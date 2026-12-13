@@ -167,6 +167,20 @@ CREATE TABLE IF NOT EXISTS users (
     created_at timestamptz NOT NULL DEFAULT now()
   );
 
+-- Solicitações de pagamento Pix manual (aprovação pelo admin)
+CREATE TABLE IF NOT EXISTS payment_requests (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    plan text NOT NULL REFERENCES plans(code),
+    amount_cents integer NOT NULL,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    txid text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    decided_at timestamptz,
+    decided_by text
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_requests_store ON payment_requests(store_id, status);
+
 -- Planos (preços ainda como hipótese)
 INSERT INTO plans(code,name,price_cents,max_products,description) VALUES
   ('gratis','Grátis',0,5,'Até 5 produtos para começar'),
@@ -190,3 +204,4 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;

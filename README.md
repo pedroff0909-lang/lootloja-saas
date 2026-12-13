@@ -5,9 +5,10 @@ códigos, recebe pedidos com entrega automática e assina um plano mensal
 (Grátis / Pro R$ 29,90 / Loja R$ 59,90 — preços ainda como hipótese).
 
 > **Situação honesta:** o código está pronto e testado, mas **ainda não está
-> cobrando ninguém**. Sem a chave do Asaas, o pagamento roda em **mock**
-> (simulação). Cobrança real só depois da conta aprovada e dos testes em
-> sandbox.
+> cobrando ninguém automaticamente**. Sem a chave do Asaas, o pagamento
+> roda em **mock** (simulação) — ou em **Pix manual** (ver abaixo), se a
+> `PIX_KEY` estiver configurada. Cobrança automática só depois da conta
+> Asaas aprovada e dos testes em sandbox.
 
 ## Arquitetura (decisão de 2026-12-12: começar grátis)
 
@@ -15,7 +16,7 @@ códigos, recebe pedidos com entrega automática e assina um plano mensal
 |---|---|---|
 | App (API + telas) | **Vercel** serverless (`api/index.js` + `public/`) | Grátis (Hobby) |
 | Banco de dados | **Postgres no Supabase** via `DATABASE_URL` | Grátis |
-| Pagamento | Asaas (mock sem chave) | Sem mensalidade; taxa por cobrança |
+| Pagamento | Pix manual (Nubank) agora; Asaas depois | Pix sem taxa; Asaas por cobrança |
 | Plano B | Render/Docker com SQLite em disco (`render.yaml`, `Dockerfile`) | ~US$ 7,25/mês |
 
 O mesmo código roda nos dois jeitos: com `DATABASE_URL` definida usa
@@ -79,9 +80,11 @@ de arquivo é testado no modo SQLite; no Postgres, backup é do provedor.
    - `DATABASE_URL` = connection string do pooler (passo 1.3)
    - `NODE_ENV` = `production`
    - `APP_URL` = URL pública final (opcional; sem ela, usa a URL do deploy)
+   - Pix manual (opcional): `PIX_KEY`, `PIX_RECEIVER_NAME`,
+     `PIX_RECEIVER_CITY` e `ADMIN_EMAILS` (e-mail de quem aprova).
    - Asaas/e-mail: deixar vazios por enquanto (mock/outbox).
 3. Deploy. Conferir `https://SEU-APP.vercel.app/health` — deve responder
-   `{"ok":true,"database":"postgres","paymentMode":"mock",...}`.
+   `{"ok":true,"database":"postgres","paymentMode":"mock"|"pix-manual",...}`.
 4. Criar a primeira conta pela tela e cadastrar um produto de teste.
 
 ### Limites dos planos grátis (conferir antes de divulgar; mudam com o tempo)
@@ -105,6 +108,17 @@ com disco persistente para o SQLite (~US$ 7/mês + US$ 0,25/mês do disco).
 Se preferir manter o Postgres do Supabase, basta definir `DATABASE_URL`
 também no Render e o app usa o mesmo banco. Atenção: trocar de banco não
 migra os dados sozinho — exportar/importar antes de virar a chave.
+
+## Pix manual (validar os primeiros clientes)
+
+Enquanto a conta Asaas não sai, dá para receber por **Pix manual** na conta
+Nubank: o vendedor clica em assinar, vê QR Code + código copia-e-cola (BR
+Code com valor e txid únicos), paga e envia o comprovante. Quem estiver em
+`ADMIN_EMAILS` vê o menu **Aprovações** no painel, confere valor/txid no app
+do banco e aprova — o plano libera por 30 dias. Recusar não libera nada.
+Solicitação pendente do mesmo plano é reutilizada (não duplica); pedir outro
+plano encerra a pendente anterior. Sem `PIX_KEY`, nada muda (mock). Quando a
+chave real do Asaas entrar, o checkout volta a ser automático sozinho.
 
 ## Ligar o dinheiro de verdade (depois)
 
@@ -133,6 +147,7 @@ src/server.js    handler HTTP, API, webhook, regras de plano (listen só local)
 src/db.js        banco: Postgres (DATABASE_URL) ou SQLite local, mesma API
 src/auth.js      senha (scrypt), tokens, slug
 src/asaas.js     cliente Asaas (mock sem chave; sandbox/produção por env)
+src/pix.js       Pix manual: BR Code copia-e-cola, QR SVG, admins
 src/email.js     templates + outbox (+ envio via Resend se configurado)
 public/          telas (cadastro, login, produtos, planos) — CDN na Vercel
 schema.sql       schema Postgres idempotente p/ colar no SQL Editor

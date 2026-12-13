@@ -22,10 +22,10 @@ const base = `http://127.0.0.1:${port}`;
 let passed = 0;
 function ok(name) { passed++; console.log(`  ✓ ${name}`); }
 
-function client() {
+function client(baseUrl = base) {
   let cookie = '';
   return async (pathname, options = {}) => {
-    const res = await fetch(base + pathname, {
+    const res = await fetch(baseUrl + pathname, {
       ...options,
       headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}), ...(options.headers || {}) },
     });
@@ -158,6 +158,96 @@ async function main() {
     assert.strictEqual(restoreOut.counts.stores, 2);
     assert.ok(restoreOut.counts.products >= 6);
     ok('backup gerado e restaurado em cópia com dados conferidos');
+    }
+
+
+    // ---------- Pix manual (segunda instância, mesma base, PIX_KEY fictícia) ----------
+    const pixPort = port + 1000;
+    const pixBase = `http://127.0.0.1:${pixPort}`;
+    const ADMIN = `admin-${run}@teste.com`;
+    const CARLA = `carla-${run}@teste.com`; const DAVI = `davi-${run}@teste.com`;
+    const pixServer = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
+      env: { ...process.env, PORT: String(pixPort), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl,
+        NODE_ENV: 'test', ASAAS_API_KEY: '', PIX_KEY: 'chave-pix-ficticia@teste.com',
+        PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      for (let i = 0; i < 50; i++) {
+        try { const r = await fetch(`${pixBase}/health`); if (r.ok) break; } catch { /* subindo */ }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const pixHealth = await (await fetch(`${pixBase}/health`)).json();
+      assert.strictEqual(pixHealth.paymentMode, 'pix-manual');
+      const admin = client(pixBase); const carla = client(pixBase); const davi = client(pixBase);
+      r = await admin('/api/auth/register', post({ name: 'Admin', storeName: 'Loja Admin', email: ADMIN, password: 'senha12345' }));
+      assert.strictEqual(r.status, 201);
+      r = await carla('/api/auth/register', post({ name: 'Carla', storeName: 'Loja da Carla', email: CARLA, password: 'senha12345' }));
+      assert.strictEqual(r.status, 201);
+      r = await davi('/api/auth/register', post({ name: 'Davi', storeName: 'Loja do Davi', email: DAVI, password: 'senha12345' }));
+      assert.strictEqual(r.status, 201);
+      assert.strictEqual((await admin('/api/me')).data.isAdmin, true);
+      assert.strictEqual((await carla('/api/me')).data.isAdmin, false);
+
+      // Valor vem da tabela de planos, nunca do cliente (amountCents: 1 ignorado).
+      r = await carla('/api/subscription/checkout', post({ plan: 'pro', amountCents: 1 }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.mode, 'pix-manual');
+      assert.strictEqual(r.data.request.amountCents, 2990);
+      assert.strictEqual(r.data.request.status, 'pending');
+      assert.ok(r.data.brCode.includes('540529.90'), 'BR Code com valor do plano');
+      assert.ok(r.data.brCode.includes(r.data.request.txid), 'BR Code com txid');
+      assert.ok(r.data.brCode.includes('chave-pix-ficticia@teste.com'), 'BR Code com a chave');
+      const { crc16 } = require('../src/pix');
+      assert.strictEqual(r.data.brCode.slice(-4), crc16(r.data.brCode.slice(0, -4)), 'CRC16 válido');
+      assert.ok(r.data.qrSvg.startsWith('<svg'), 'QR Code em SVG');
+      const carlaRequestId = r.data.request.id; const carlaTxid = r.data.request.txid;
+      ok('Pix manual cria solicitação com BR Code (valor + txid + CRC) e QR SVG');
+
+      r = await carla('/api/subscription/checkout', post({ plan: 'pro' }));
+      assert.strictEqual(r.status, 200); assert.strictEqual(r.data.reused, true);
+      assert.strictEqual(r.data.request.id, carlaRequestId);
+      assert.strictEqual(r.data.request.txid, carlaTxid);
+      ok('checkout repetido reutiliza a solicitação pendente (não duplica)');
+
+      r = await carla('/api/payment-requests');
+      assert.strictEqual(r.data.requests.length, 1);
+      r = await davi('/api/payment-requests');
+      assert.strictEqual(r.data.requests.length, 0, 'Davi não vê solicitação da Carla');
+      ok('ISOLAMENTO: vendedor só vê as próprias solicitações Pix');
+
+      r = await carla('/api/admin/payment-requests');
+      assert.strictEqual(r.status, 403);
+      r = await carla(`/api/admin/payment-requests/${carlaRequestId}/approve`, post({}));
+      assert.strictEqual(r.status, 403, 'vendedor não aprova o próprio pagamento');
+      assert.strictEqual((await carla('/api/me')).data.subscription.plan, 'gratis');
+      ok('não-admin recebe 403 na lista e na aprovação');
+
+      r = await admin('/api/admin/payment-requests');
+      assert.strictEqual(r.status, 200);
+      const pending = r.data.requests.find((x) => x.id === carlaRequestId);
+      assert.ok(pending && pending.storeName === 'Loja da Carla' && pending.amountCents === 2990);
+      r = await admin(`/api/admin/payment-requests/${carlaRequestId}/approve`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await carla('/api/me');
+      assert.strictEqual(r.data.subscription.plan, 'pro');
+      assert.strictEqual(r.data.subscription.status, 'active');
+      assert.ok(new Date(r.data.subscription.currentPeriodEnd) > new Date(Date.now() + 29 * 24 * 3600 * 1000));
+      r = await admin(`/api/admin/payment-requests/${carlaRequestId}/approve`, post({}));
+      assert.strictEqual(r.status, 409, 'decisão repetida é recusada');
+      ok('admin aprova e o plano Pro libera por 30 dias');
+
+      r = await davi('/api/subscription/checkout', post({ plan: 'loja' }));
+      assert.strictEqual(r.status, 201); assert.strictEqual(r.data.request.amountCents, 5990);
+      const daviRequestId = r.data.request.id;
+      r = await admin(`/api/admin/payment-requests/${daviRequestId}/reject`, post({}));
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual((await davi('/api/me')).data.subscription.plan, 'gratis');
+      r = await davi('/api/payment-requests');
+      assert.strictEqual(r.data.requests[0].status, 'rejected');
+      ok('admin recusa e o plano NÃO libera');
+    } finally {
+      pixServer.kill('SIGTERM');
     }
 
     console.log(`\nTODOS OS TESTES PASSARAM (${passed} verificações)`);

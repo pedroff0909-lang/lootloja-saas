@@ -78,6 +78,73 @@ function markCurrentPlan(planName) {
   });
 }
 
+
+/* ----- Pix manual ----- */
+const statusLabel = { pending: '⏳ Aguardando conferência', approved: '✅ Aprovado', rejected: '❌ Recusado' };
+function showPixBox(d) {
+  const box = $('#pixBox');
+  if (!d || d.mode !== 'pix-manual') { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = `
+    <h3>Pague via Pix — ${brl(d.request.amountCents)}</h3>
+    <p class="section-sub">Escaneie o QR Code ou copie o código abaixo. Depois envie o comprovante para a gente conferir — a liberação do plano é <strong>manual</strong>, após a conferência do pagamento.</p>
+    <div class="pix-qr">${d.qrSvg || ''}</div>
+    <label>Chave Pix
+      <input readonly value="${escapeHtml(d.pixKey)}">
+    </label>
+    <label>Código Pix copia-e-cola
+      <textarea readonly rows="3">${escapeHtml(d.brCode)}</textarea>
+    </label>
+    <button type="button" class="btn-primary" id="copyPix">Copiar código Pix</button>
+    <p class="form-hint">Recebedor: ${escapeHtml(d.receiverName)} · Identificação (txid): ${escapeHtml(d.request.txid)} · Status: ${escapeHtml(statusLabel[d.request.status] || d.request.status)}</p>`;
+  $('#copyPix').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(d.brCode); msg('Código Pix copiado! Cole no app do seu banco 📋'); }
+    catch { msg('Não consegui copiar automaticamente. Selecione o código e copie manualmente.', 'error'); }
+  });
+  box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+function renderMyRequests(requests) {
+  const el = $('#myRequests');
+  if (!requests.length) { el.innerHTML = ''; return; }
+  el.innerHTML = '<h3>Suas solicitações de pagamento</h3>' + requests.map((r) => `
+    <article class="request-card">
+      <strong>Plano ${escapeHtml(r.plan)} — ${brl(r.amountCents)}</strong>
+      <span>${escapeHtml(statusLabel[r.status] || r.status)}</span>
+      <small>txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
+      ${r.status === 'pending' && r.brCode ? `<button type="button" class="btn-ghost" data-show-pix="${escapeHtml(r.id)}">Ver QR Code / código Pix</button>` : ''}
+    </article>`).join('');
+  el.querySelectorAll('[data-show-pix]').forEach((btn) => btn.addEventListener('click', () => {
+    const r = requests.find((x) => String(x.id) === btn.dataset.showPix);
+    if (r) showPixBox({ mode: 'pix-manual', request: r, brCode: r.brCode, qrSvg: r.qrSvg, pixKey: r.pixKey, receiverName: r.receiverName });
+  }));
+}
+async function loadMyRequests() {
+  try { renderMyRequests((await api('/api/payment-requests')).requests); } catch { /* painel segue sem a lista */ }
+}
+async function loadAdminRequests() {
+  const el = $('#adminRequests');
+  try {
+    const { requests } = await api('/api/admin/payment-requests');
+    el.innerHTML = requests.length ? requests.map((r) => `
+      <article class="request-card">
+        <strong>${escapeHtml(r.storeName)} — Plano ${escapeHtml(r.planName)} · ${brl(r.amountCents)}</strong>
+        <span>${escapeHtml(r.ownerEmail)}</span>
+        <small>txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
+        <div class="row">
+          <button type="button" class="btn-primary" data-decide="approve" data-id="${escapeHtml(r.id)}">Aprovar e liberar plano</button>
+          <button type="button" class="btn-ghost danger" data-decide="reject" data-id="${escapeHtml(r.id)}">Recusar</button>
+        </div>
+      </article>`).join('')
+      : '<p class="section-sub">Nenhuma solicitação pendente. 🎉</p>';
+    el.querySelectorAll('[data-decide]').forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        const d = await api(`/api/admin/payment-requests/${btn.dataset.id}/${btn.dataset.decide}`, { method: 'POST', body: '{}' });
+        msg(d.message); loadAdminRequests(); refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
 async function refresh() {
   try {
     const me = await api('/api/me');
@@ -85,13 +152,18 @@ async function refresh() {
     $('#hello').textContent = `Olá, ${me.user.name} 👋`;
     $('#planInfo').textContent = `Plano ${me.subscription.planName} · ${me.subscription.status} — loja ${me.store.name}`;
     markCurrentPlan(me.subscription.planName);
-    $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste' : `Pagamento: Asaas ${me.paymentMode}`;
+    $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste'
+      : me.paymentMode === 'pix-manual' ? '💚 Pagamento via Pix (liberação manual)' : `Pagamento: Asaas ${me.paymentMode}`;
+    $('#adminNav').hidden = !me.isAdmin;
+    if (me.isAdmin) loadAdminRequests();
+    loadMyRequests();
     const { products } = await api('/api/products');
     renderProducts(products);
   } catch {
     $('#auth').hidden = false; $('#panel').hidden = true;
     const health = await api('/health').catch(() => null);
-    if (health) $('#mode').textContent = health.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste' : '';
+    if (health) $('#mode').textContent = health.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste'
+      : health.paymentMode === 'pix-manual' ? '💚 Pagamento via Pix (liberação manual)' : '';
   }
 }
 $('#registerForm').addEventListener('submit', async (e) => { e.preventDefault();
@@ -117,8 +189,11 @@ $('#productForm').addEventListener('submit', async (e) => { e.preventDefault();
   try { await api('/api/products', { method: 'POST', body: JSON.stringify({ name: d.name, priceCents: Math.round(parseFloat(String(d.price).replace(',', '.')) * 100) }) }); msg('Produto cadastrado! 📦'); e.target.reset(); refresh(); }
   catch (err) { msg(err.message, 'error'); } });
 $$('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
-  try { const d = await api('/api/subscription/checkout', { method: 'POST', body: JSON.stringify({ plan: btn.dataset.plan }) }); msg(d.message); refresh(); }
-  catch (err) { msg(err.message, 'error'); } }));
+  try {
+    const d = await api('/api/subscription/checkout', { method: 'POST', body: JSON.stringify({ plan: btn.dataset.plan }) });
+    msg(d.message);
+    if (d.mode === 'pix-manual') { showPixBox(d); loadMyRequests(); } else refresh();
+  } catch (err) { msg(err.message, 'error'); } }));
 $('#cancelPlan').addEventListener('click', async () => {
   try { const d = await api('/api/subscription/cancel', { method: 'POST', body: '{}' }); msg(d.message); refresh(); }
   catch (err) { msg(err.message, 'error'); } });

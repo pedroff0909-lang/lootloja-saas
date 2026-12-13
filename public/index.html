@@ -91,6 +91,7 @@
       <button type="button" data-section="overview" aria-current="page"><span aria-hidden="true">🏠</span>Visão geral</button>
       <button type="button" data-section="products"><span aria-hidden="true">📦</span>Produtos</button>
       <button type="button" data-section="plans"><span aria-hidden="true">👑</span>Planos</button>
+      <button type="button" data-section="admin" id="adminNav" hidden><span aria-hidden="true">✅</span>Aprovações</button>
     </nav>
 
     <div class="panel-body">
@@ -173,6 +174,8 @@
             <p class="current-tag" hidden>Seu plano atual</p>
           </article>
         </div>
+        <div id="pixBox" class="pix-box" hidden></div>
+        <div id="myRequests" class="my-requests"></div>
         <div class="account-area">
           <h3>Sua conta</h3>
           <div class="row">
@@ -180,6 +183,11 @@
             <button type="button" id="logout" class="btn-ghost danger">Sair</button>
           </div>
         </div>
+      </div>
+      <div class="panel-section" data-panel="admin" hidden>
+        <h2>Aprovações Pix</h2>
+        <p class="section-sub">Confira o pagamento no app do Nubank (valor e txid) antes de aprovar. Aprovar libera o plano por 30 dias.</p>
+        <div id="adminRequests" class="admin-requests"></div>
       </div>
     </div>
   </section>

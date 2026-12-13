@@ -175,6 +175,18 @@ const SQLITE_SCHEMA = `
     details_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS payment_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL REFERENCES plans(code),
+    amount_cents INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    txid TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    decided_at TEXT,
+    decided_by TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_requests_store ON payment_requests(store_id, status);
 `;
 
 function createSqliteDb(dbPath = DB_PATH) {
@@ -358,6 +370,18 @@ const PG_SCHEMA = `
     details_json jsonb NOT NULL DEFAULT '{}',
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  CREATE TABLE IF NOT EXISTS payment_requests (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    plan text NOT NULL REFERENCES plans(code),
+    amount_cents integer NOT NULL,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    txid text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    decided_at timestamptz,
+    decided_by text
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_requests_store ON payment_requests(store_id, status);
 `;
 
 // RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
@@ -380,6 +404,7 @@ const PG_RLS = `
   ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
 `;
 
 function toPgPlaceholders(sql) {

@@ -15,6 +15,8 @@ const { getDb } = require('./db');
 const { hashPassword, verifyPassword, randomToken, tokenHash, slugify } = require('./auth');
 const { queueEmail } = require('./email');
 const asaas = require('./asaas');
+const pix = require('./pix');
+const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_URL = process.env.APP_URL
@@ -101,6 +103,30 @@ function rateLimited(key) {
   return arr.length > 20;
 }
 
+// ---------- Pix manual (Nubank) ----------
+function paymentMode() {
+  if (!asaas.isMock()) return asaas.config().env;
+  return pix.isConfigured() ? 'pix-manual' : 'mock';
+}
+function newTxid() {
+  // txid do BR Code: até 25 caracteres alfanuméricos, único por solicitação.
+  return ('LL' + Date.now().toString(36) + crypto.randomBytes(6).toString('hex')).toUpperCase().slice(0, 25);
+}
+function pixPayloadFor(request) {
+  const c = pix.config();
+  const brCode = pix.buildBrCode({
+    key: c.key, receiverName: c.receiverName, receiverCity: c.receiverCity,
+    amountCents: request.amount_cents, txid: request.txid,
+  });
+  return { brCode, qrSvg: pix.qrSvg(brCode), pixKey: c.key, receiverName: c.receiverName };
+}
+function publicRequest(r) {
+  return {
+    id: r.id, plan: r.plan, amountCents: r.amount_cents, status: r.status,
+    txid: r.txid, createdAt: r.created_at, decidedAt: r.decided_at,
+  };
+}
+
 async function handleApi(req, res, url) {
   const method = req.method;
   const p = url.pathname;
@@ -108,7 +134,7 @@ async function handleApi(req, res, url) {
   if (p === '/health' && method === 'GET') {
     try {
       await db.get('SELECT 1 AS ok');
-      return sendJson(res, 200, { ok: true, service: 'lootloja', database: db.kind, paymentMode: asaas.isMock() ? 'mock' : asaas.config().env, time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'lootloja', database: db.kind, paymentMode: paymentMode(), time: new Date().toISOString() });
     } catch (e) { return sendJson(res, 503, { ok: false, error: 'banco indisponível' }); }
   }
   if (p === '/api/plans' && method === 'GET') {
@@ -251,7 +277,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, user: { id: user.id, name: user.name, email: user.email },
       store: { id: user.store_id, name: user.store_name, slug: user.store_slug },
       subscription: { plan: sub.plan_code, planName: sub.plan_name, status: sub.status, maxProducts: sub.max_products, currentPeriodEnd: sub.current_period_end },
-      paymentMode: asaas.isMock() ? 'mock' : asaas.config().env });
+      paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/store' && method === 'PATCH') {
     const b = await readBody(req); const name = String(b.name || '').trim();
@@ -355,12 +381,37 @@ async function handleApi(req, res, url) {
   if (p === '/api/subscription' && method === 'GET') {
     const sub = await getSubscription(user.store_id);
     const payments = await db.all('SELECT * FROM payments WHERE store_id=? ORDER BY id DESC LIMIT 20', user.store_id);
-    return sendJson(res, 200, { ok: true, subscription: sub, payments, paymentMode: asaas.isMock() ? 'mock' : asaas.config().env });
+    return sendJson(res, 200, { ok: true, subscription: sub, payments, paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/subscription/checkout' && method === 'POST') {
     const b = await readBody(req);
     const plan = await db.get('SELECT * FROM plans WHERE code=?', String(b.plan || ''));
     if (!plan || plan.code === 'gratis') return fail(res, 400, 'Escolha o plano Pro ou Loja para assinar.');
+    // Pix manual tem prioridade enquanto o Asaas estiver em mock; com a
+    // conta Asaas real conectada, o checkout volta a ser automático.
+    if (pix.isConfigured() && asaas.isMock()) {
+      // Reutiliza a solicitação pendente do mesmo plano (não duplica) e
+      // encerra pendente de outro plano, para não confundir a conferência.
+      const existing = await db.get(
+        "SELECT * FROM payment_requests WHERE store_id=? AND plan=? AND status='pending' ORDER BY id DESC LIMIT 1",
+        user.store_id, plan.code);
+      if (existing) {
+        return sendJson(res, 200, { ok: true, mode: 'pix-manual', reused: true,
+          message: 'Você já tem uma solicitação Pix pendente para este plano. Pague com o código abaixo e envie o comprovante.',
+          request: publicRequest(existing), ...pixPayloadFor(existing) });
+      }
+      await db.run(`UPDATE payment_requests SET status='rejected', decided_at=?, decided_by='sistema:nova-solicitacao'
+        WHERE store_id=? AND status='pending'`, nowIso(), user.store_id);
+      const txid = newTxid();
+      const info = await db.run(
+        'INSERT INTO payment_requests(store_id,plan,amount_cents,status,txid) VALUES (?,?,?,?,?) RETURNING id',
+        user.store_id, plan.code, plan.price_cents, 'pending', txid);
+      const request = await db.get('SELECT * FROM payment_requests WHERE id=?', Number(info.lastInsertRowid));
+      await audit(user.store_id, user.id, 'pix_request_created', { plan: plan.code, txid });
+      return sendJson(res, 201, { ok: true, mode: 'pix-manual', reused: false,
+        message: 'Pague via Pix e envie o comprovante. A liberação é manual, após a conferência do pagamento.',
+        request: publicRequest(request), ...pixPayloadFor(request) });
+    }
     const sub = await getSubscription(user.store_id);
     const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
     let result;
@@ -386,6 +437,63 @@ async function handleApi(req, res, url) {
         : 'Cobrança criada no Asaas. O plano libera quando o webhook confirmar o pagamento.',
       payment: { id: Number(paymentInfo.lastInsertRowid), providerPaymentId: result.paymentId, amountCents: plan.price_cents, invoiceUrl: result.invoiceUrl, pixPayload: result.pixPayload } });
   }
+
+  // Solicitações Pix do próprio vendedor (isolamento por store_id).
+  if (p === '/api/payment-requests' && method === 'GET') {
+    const rows = await db.all(
+      'SELECT * FROM payment_requests WHERE store_id=? ORDER BY id DESC LIMIT 20', user.store_id);
+    return sendJson(res, 200, { ok: true, requests: rows.map((r) => ({
+      ...publicRequest(r),
+      ...(r.status === 'pending' && pix.isConfigured() ? pixPayloadFor(r) : {}),
+    })) });
+  }
+
+  // Aprovação manual — só e-mails em ADMIN_EMAILS (o Pedro).
+  if (p === '/api/admin/payment-requests' && method === 'GET') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ver as solicitações.');
+    const rows = await db.all(`SELECT pr.*, s.name AS store_name, u.email AS owner_email, pl.name AS plan_name
+      FROM payment_requests pr
+      JOIN stores s ON s.id = pr.store_id
+      JOIN users u ON u.id = s.owner_user_id
+      JOIN plans pl ON pl.code = pr.plan
+      WHERE pr.status='pending' ORDER BY pr.id ASC LIMIT 100`);
+    return sendJson(res, 200, { ok: true, requests: rows.map((r) => ({
+      ...publicRequest(r), storeId: r.store_id, storeName: r.store_name,
+      ownerEmail: r.owner_email, planName: r.plan_name,
+    })) });
+  }
+  const decideMatch = p.match(/^\/api\/admin\/payment-requests\/(\d+)\/(approve|reject)$/);
+  if (decideMatch && method === 'POST') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem aprovar pagamentos.');
+    const requestId = Number(decideMatch[1]);
+    const approve = decideMatch[2] === 'approve';
+    const request = await db.get('SELECT * FROM payment_requests WHERE id=?', requestId);
+    if (!request) return fail(res, 404, 'Solicitação não encontrada.');
+    if (request.status !== 'pending') return fail(res, 409, 'Esta solicitação já foi decidida.');
+    await db.transaction(async (tx) => {
+      const upd = await tx.run(
+        "UPDATE payment_requests SET status=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
+        approve ? 'approved' : 'rejected', nowIso(), user.email, requestId);
+      if (Number(upd.changes) === 0) throw new Error('solicitação já decidida');
+      if (approve) {
+        // Mesma ativação do webhook: plano ativo por 30 dias.
+        await tx.run(`UPDATE subscriptions SET plan_code=?, pending_plan_code=NULL, status='active',
+          provider='pix-manual', grace_until=NULL, current_period_end=?, updated_at=?
+          WHERE store_id=?`, request.plan, daysFromNowIso(30), nowIso(), request.store_id);
+      }
+    });
+    const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', request.store_id);
+    if (approve && owner) {
+      const plan = await db.get('SELECT * FROM plans WHERE code=?', request.plan);
+      await queueEmail(db, { storeId: request.store_id, to: owner.email, template: 'payment_confirmed',
+        data: { planName: plan.name, amount: brl(request.amount_cents) } });
+    }
+    await audit(request.store_id, user.id, approve ? 'pix_request_approved' : 'pix_request_rejected',
+      { requestId, txid: request.txid, decidedBy: user.email });
+    return sendJson(res, 200, { ok: true,
+      message: approve ? 'Pagamento aprovado. Plano liberado por 30 dias.' : 'Solicitação recusada.' });
+  }
+
   if (p === '/api/subscription/cancel' && method === 'POST') {
     const sub = await getSubscription(user.store_id);
     try { await asaas.cancelSubscription(sub.provider_subscription_id); } catch { /* cancelamento local continua */ }
@@ -427,7 +535,7 @@ async function handler(req, res) {
 const server = http.createServer(handler);
 if (require.main === module) {
   server.listen(PORT, () => log('info', 'lootloja_started', {
-    port: PORT, database: db.kind, paymentMode: asaas.isMock() ? 'mock' : asaas.config().env,
+    port: PORT, database: db.kind, paymentMode: paymentMode(),
   }));
 }
 module.exports = { handler, server, db };
