@@ -435,3 +435,47 @@ input:focus{outline:none;border-color:var(--neon);box-shadow:0 0 0 4px rgba(34,2
 
 /* Honeypot anti-robô: invisível para humanos, presente no HTML. */
 .hp-field{position:absolute!important;left:-9999px!important;top:auto;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none}
+
+/* ---------- Código da loja + administração de lojas ---------- */
+.store-code-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.store-code{
+  font-size:clamp(22px,6vw,30px);font-weight:900;letter-spacing:.08em;color:var(--neon);
+  background:rgba(34,255,154,.09);border:1.5px dashed rgba(34,255,154,.5);
+  padding:12px 18px;border-radius:15px;
+}
+.plan-status-banner{
+  margin:-8px 0 22px;padding:15px 18px;border-radius:16px;line-height:1.55;font-weight:700;
+  background:rgba(34,211,238,.08);border:1px solid rgba(34,211,238,.4);color:var(--text);
+}
+.plan-status-banner:empty{display:none}
+.plan-status-banner.expired{background:rgba(250,204,21,.09);border-color:rgba(250,204,21,.45)}
+.admin-tabs{grid-template-columns:1fr 1fr;margin-bottom:22px}
+.admin-summary{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-bottom:22px}
+.admin-summary .stat-card{padding:16px}
+.admin-summary .stat-card p{font-size:14.5px;color:var(--muted)}
+.admin-summary .stat-card strong{display:block;font-size:27px;color:var(--text)}
+.admin-activate-form{margin-bottom:22px}
+.days-presets{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.days-presets .btn-ghost{min-height:48px;padding:10px 4px;font-size:14.5px;border-radius:13px}
+.days-presets .btn-ghost[aria-pressed="true"]{
+  color:#04150c;background:var(--grad);border-color:transparent;font-weight:900;
+}
+.admin-search{display:grid;gap:14px;margin-bottom:8px}
+.admin-stores{display:grid;gap:4px}
+.admin-store-card{display:grid;gap:8px}
+.admin-store-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between}
+.admin-store-head strong{font-size:17px;overflow-wrap:anywhere}
+.admin-store-meta{display:grid;gap:4px;color:var(--muted);font-size:14.5px;line-height:1.5}
+.admin-store-meta small{opacity:.85}
+.status-chip{
+  font-size:12.5px;font-weight:900;letter-spacing:.03em;padding:6px 11px;border-radius:999px;
+  color:var(--cyan);background:rgba(34,211,238,.1);border:1px solid rgba(34,211,238,.45);
+}
+.status-chip.ativo{color:var(--neon);background:rgba(34,255,154,.1);border-color:rgba(34,255,154,.5)}
+.status-chip.vencido{color:var(--amber);background:rgba(250,204,21,.1);border-color:rgba(250,204,21,.5)}
+.admin-store-card details{color:var(--muted);font-size:14px;line-height:1.6}
+.admin-store-card summary{cursor:pointer;font-weight:800;color:var(--cyan);min-height:36px}
+@media(min-width:640px){
+  .admin-summary{grid-template-columns:repeat(4,1fr)}
+  .admin-search{grid-template-columns:1fr auto;align-items:end}
+}

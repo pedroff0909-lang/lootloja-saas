@@ -13,6 +13,8 @@ const TEMPLATES = {
   order_delivered: (d) => ({ subject: `Seu código chegou! ✅ ${d.storeName}`, body: `Olá, ${d.name}!\n\nPagamento confirmado. Aqui está o código do seu pedido "${d.productName}" na loja ${d.storeName}:\n\n${d.code}\n\nVocê também pode ver o código na página do pedido:\n${d.trackingUrl}\n\nObrigado pela compra!` }),
   order_canceled: (d) => ({ subject: `Pedido cancelado — ${d.storeName}`, body: `Olá, ${d.name}.\n\nSeu pedido de "${d.productName}" na loja ${d.storeName} foi cancelado.\nSe você já pagou via Pix, fale com a loja para combinar o reembolso.` }),
   payment_overdue: (d) => ({ subject: 'Pagamento atrasado do LootLoja', body: `Olá!\n\nA cobrança do plano ${d.planName} venceu. Você tem alguns dias de tolerância para pagar sem perder os recursos.\nRegularize aqui: ${d.invoiceUrl || '(link no painel)'}` }),
+  plan_activated: (d) => ({ subject: `Plano ${d.planName} ativado na sua loja ✅`, body: `Olá!\n\nO plano ${d.planName} da loja "${d.storeName}" foi ativado por ${d.days} dia(s), válido até ${d.periodEnd}.\nConfira no painel do LootLoja.\n\nEquipe LootLoja` }),
+  plan_deactivated: (d) => ({ subject: 'Sua loja voltou para o plano Grátis', body: `Olá!\n\nA loja "${d.storeName}" voltou para o plano Grátis. Seus produtos continuam cadastrados; valem os limites do plano Grátis.\nSe isso foi um engano, fale com o suporte informando o código da sua loja: ${d.storeCode}.\n\nEquipe LootLoja` }),
 };
 
 async function queueEmail(db, { storeId = null, to, template, data = {} }) {

@@ -39,7 +39,7 @@ npm start       # http://localhost:3000 (SQLite local)
 
 ```bash
 npm run check   # sintaxe de todos os arquivos JS
-npm test        # suíte completa contra SQLite descartável (43 verificações)
+npm test        # suíte completa contra SQLite descartável (61 verificações)
 ```
 
 A mesma suíte roda contra um Postgres real descartável:
@@ -129,6 +129,48 @@ do banco e aprova — o plano libera por 30 dias. Recusar não libera nada.
 Solicitação pendente do mesmo plano é reutilizada (não duplica); pedir outro
 plano encerra a pendente anterior. Sem `PIX_KEY`, nada muda (mock). Quando a
 chave real do Asaas entrar, o checkout volta a ser automático sozinho.
+
+## Administração de lojas: ativar plano pelo código
+
+Cada loja tem um **código público** no formato `LL-XXXXXX` (sem caracteres
+ambíguos como I, L, O, 0 e 1), gerado no cadastro e também para lojas
+antigas na primeira abertura após a atualização. O vendedor vê o código na
+**Visão geral** e em **Config.**, com botão de copiar, junto do plano atual,
+status (Grátis/ativo/vencido), dias restantes e vencimento. O código só
+identifica a loja: sozinho, ele não autoriza nada.
+
+Quem estiver em `ADMIN_EMAILS` vê o menu **Admin**, com duas abas:
+
+- **Aprovações Pix** — solicitações de Pix manual pendentes (acima).
+- **Lojas e planos** — resumo (total de lojas, grátis, pagantes ativas,
+  vencendo em 7 dias), busca por código/e-mail/nome/slug e a lista de lojas
+  com dono, plano, status, vencimento/dias restantes, nº de produtos, data
+  de criação, último pagamento aprovado e histórico de ativações.
+
+Fluxo para confirmar que uma loja pagou e ativar o plano:
+
+1. A loja paga fora do app (ou recebe cortesia) e informa o código dela.
+2. No menu **Admin > Lojas e planos**, digitar o código (aceita com ou sem
+   `LL-`, maiúsculas ou minúsculas) — ou tocar em **Ativar / renovar** na
+   loja da lista, que preenche o código sozinho.
+3. Escolher o plano (**Pro** ou **Loja**), a origem (**pagamento confirmado
+   fora do app**, **ativação manual** ou **cortesia**) e os **dias ativos**
+   (botões rápidos 7/30/90/365 ou campo livre de 1 a 3650).
+4. Confirmar. O plano fica ativo até hoje + dias. Se a loja já estiver
+   ativa **no mesmo plano**, os dias somam ao vencimento atual (renovação);
+   se trocar de plano ou estiver vencida/grátis, conta a partir de hoje.
+5. Para desfazer, **Voltar para o Grátis** na loja da lista (com
+   confirmação). Os produtos continuam cadastrados.
+
+Toda ativação/desativação fica registrada em `plan_activations` (quem
+ativou, plano anterior/novo, dias, origem, novo vencimento e quando) e no
+`audit_log`; aprovações de Pix manual e confirmações do Asaas também entram
+no histórico. O dono da loja é avisado por e-mail (outbox). Plano pago
+**vencido** não apaga nada: a loja volta a valer os limites do Grátis
+(5 produtos ativos) até renovar. Os endpoints são
+`GET /api/admin/stores?q=`, `POST /api/admin/stores/activate` e
+`POST /api/admin/stores/deactivate` — só para `ADMIN_EMAILS` (403 para os
+demais), com validação de plano/dias/origem no servidor e rate limit.
 
 ## Loja pública do vendedor
 

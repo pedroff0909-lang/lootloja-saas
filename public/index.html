@@ -99,7 +99,7 @@
       <button type="button" data-section="orders" aria-label="Pedidos"><span class="nav-icon" aria-hidden="true">🧾</span><span class="nav-label">Pedidos</span></button>
       <button type="button" data-section="plans" aria-label="Planos"><span class="nav-icon" aria-hidden="true">👑</span><span class="nav-label">Planos</span></button>
       <button type="button" data-section="settings" aria-label="Configurações"><span class="nav-icon" aria-hidden="true">⚙️</span><span class="nav-label">Config.</span></button>
-      <button type="button" data-section="admin" id="adminNav" hidden aria-label="Aprovações"><span class="nav-icon" aria-hidden="true">✅</span><span class="nav-label">Aprovar</span></button>
+      <button type="button" data-section="admin" id="adminNav" hidden aria-label="Administração"><span class="nav-icon" aria-hidden="true">🛡️</span><span class="nav-label">Admin</span></button>
     </nav>
 
     <div class="panel-body">
@@ -109,6 +109,7 @@
           <article class="stat-card plan-card">
             <span class="stat-icon" aria-hidden="true">👑</span>
             <p id="planInfo" class="ph-mask"></p>
+            <p id="planDetails" class="stat-note"></p>
             <button type="button" class="link-btn" data-goto="plans">Ver planos →</button>
           </article>
           <article class="stat-card">
@@ -122,6 +123,14 @@
             <span class="stat-note">Você fica com tudo que vender</span>
           </article>
         </div>
+        <article class="store-link-card store-code-card">
+          <h3>🏷️ Código da sua loja</h3>
+          <p class="section-sub">Informe este código ao suporte quando precisar ativar ou renovar seu plano. Ele identifica a loja — não é senha.</p>
+          <div class="store-code-row">
+            <code id="storeCodeOverview" class="store-code">LL-······</code>
+            <button type="button" class="btn-primary" data-copy-store-code>Copiar código</button>
+          </div>
+        </article>
         <article class="store-link-card">
           <h3>🔗 Link da sua loja pública</h3>
           <p class="section-sub">Compartilhe com seus clientes: eles veem os produtos, pagam via Pix direto para você e recebem o código após a sua confirmação.</p>
@@ -205,6 +214,7 @@
       <div class="panel-section" data-panel="plans" hidden>
         <h2>Planos</h2>
         <p class="section-sub">Sem comissão sobre vendas. Cancele quando quiser.</p>
+        <p id="planStatusPlans" class="plan-status-banner" role="status"></p>
         <div class="plan-grid">
           <article class="price-card" data-plan-card="gratis">
             <h3>Grátis</h3>
@@ -279,6 +289,14 @@
           <p class="form-hint stock-hint">Sem chave Pix, sua loja pública mostra os produtos, mas a compra fica indisponível. Confira a chave com cuidado: pagamento enviado para chave errada não volta.</p>
           <button class="btn-primary">Salvar configurações</button>
         </form>
+        <article class="store-link-card store-code-card">
+          <h3>🏷️ Código da sua loja</h3>
+          <p class="section-sub">Informe este código ao suporte para ativar ou renovar o plano.</p>
+          <div class="store-code-row">
+            <code id="storeCodeSettings" class="store-code">LL-······</code>
+            <button type="button" class="btn-primary" data-copy-store-code>Copiar código</button>
+          </div>
+        </article>
         <article class="store-link-card">
           <h3>🔗 Link da sua loja pública</h3>
           <label>Endereço da loja
@@ -292,9 +310,68 @@
       </div>
 
       <div class="panel-section" data-panel="admin" hidden>
-        <h2>Aprovações Pix</h2>
-        <p class="section-sub">Confira o pagamento no app do Nubank (valor e txid) antes de aprovar. Aprovar libera o plano por 30 dias.</p>
-        <div id="adminRequests" class="admin-requests"></div>
+        <h2>Administração</h2>
+        <div class="tabs admin-tabs" role="tablist" aria-label="Área administrativa">
+          <button type="button" role="tab" aria-selected="true" data-admin-tab="approvals">✅ Aprovações Pix</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="stores">🏪 Lojas e planos</button>
+        </div>
+
+        <div data-admin-panel="approvals">
+          <p class="section-sub">Confira o pagamento no app do Nubank (valor e txid) antes de aprovar. Aprovar libera o plano por 30 dias.</p>
+          <div id="adminRequests" class="admin-requests"></div>
+        </div>
+
+        <div data-admin-panel="stores" hidden>
+          <p class="section-sub">A loja informa o código dela (ex.: <strong>LL-7K9QX2</strong>). Você escolhe o plano e quantos dias fica ativo — renovar o mesmo plano soma os dias ao vencimento atual.</p>
+          <div id="adminSummary" class="admin-summary" aria-live="polite"></div>
+
+          <form id="adminActivateForm" class="product-form admin-activate-form">
+            <h3 class="product-form-title">Ativar / renovar plano pelo código</h3>
+            <label>Código da loja *
+              <input name="code" id="adminStoreCode" placeholder="Ex.: LL-7K9QX2" maxlength="12"
+                autocomplete="off" autocapitalize="characters" required>
+            </label>
+            <div class="form-row">
+              <label>Plano *
+                <select name="plan" id="adminPlan">
+                  <option value="pro">Pro — até 100 produtos</option>
+                  <option value="loja">Loja — produtos ilimitados</option>
+                </select>
+              </label>
+              <label>Origem *
+                <select name="origin" id="adminOrigin">
+                  <option value="pagamento_externo">Pagamento confirmado fora do app</option>
+                  <option value="manual">Ativação manual</option>
+                  <option value="cortesia">Cortesia (grátis para a loja)</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-label">Dias ativos *</div>
+            <div class="days-presets" role="group" aria-label="Dias ativos rápidos">
+              <button type="button" class="btn-ghost" data-days-preset="7">7 dias</button>
+              <button type="button" class="btn-ghost" data-days-preset="30">30 dias</button>
+              <button type="button" class="btn-ghost" data-days-preset="90">90 dias</button>
+              <button type="button" class="btn-ghost" data-days-preset="365">365 dias</button>
+            </div>
+            <label>…ou informe os dias (1 a 3650)
+              <input name="days" id="adminDays" type="number" inputmode="numeric"
+                min="1" max="3650" step="1" value="30" required>
+            </label>
+            <button class="btn-primary">Ativar plano da loja</button>
+          </form>
+
+          <form id="adminSearchForm" class="admin-search">
+            <label>Buscar loja por código, e-mail, nome ou slug
+              <input name="q" id="adminSearchInput" placeholder="Ex.: LL-7K9QX2, loja@email.com, nome da loja…"
+                autocomplete="off">
+            </label>
+            <div class="row">
+              <button class="btn-primary">Buscar</button>
+              <button type="button" class="btn-ghost" id="adminSearchClear">Mostrar todas</button>
+            </div>
+          </form>
+          <div id="adminStores" class="admin-stores"></div>
+        </div>
       </div>
     </div>
   </section>

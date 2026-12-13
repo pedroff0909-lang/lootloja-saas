@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS users (
     owner_user_id bigint NOT NULL REFERENCES users(id),
     name text NOT NULL,
     slug text NOT NULL UNIQUE,
+    code text UNIQUE,
     pix_key text,
     pix_receiver_name text,
     pix_receiver_city text,
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS users (
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
+  -- Código público da loja (LL-XXXXXX), gerado pelo app também para lojas antigas.
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS code text;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -228,6 +232,21 @@ CREATE TABLE IF NOT EXISTS rate_limit_events (
 );
 CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
 
+-- Histórico de ativações de plano (manual/cortesia/pagamento externo/Pix/Asaas).
+CREATE TABLE IF NOT EXISTS plan_activations (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  plan_code text NOT NULL REFERENCES plans(code),
+  previous_plan_code text REFERENCES plans(code),
+  days integer NOT NULL DEFAULT 0,
+  origin text NOT NULL CHECK (origin IN ('manual','cortesia','pagamento_externo','pix_manual','asaas','desativacao')),
+  activated_by_user_id bigint REFERENCES users(id) ON DELETE SET NULL,
+  activated_by_email text,
+  new_period_end timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
+
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE stores ENABLE ROW LEVEL SECURITY;
   ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
@@ -245,3 +264,4 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;

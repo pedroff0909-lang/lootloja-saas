@@ -11,7 +11,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { getDb } = require('./db');
+const { getDb, generateStoreCode, normalizeStoreCode } = require('./db');
 const { hashPassword, verifyPassword, randomToken, tokenHash, slugify } = require('./auth');
 const { queueEmail } = require('./email');
 const asaas = require('./asaas');
@@ -104,7 +104,8 @@ async function currentUser(req) {
   const token = cookies(req).lootloja_session;
   if (!token) return null;
   const row = await db.get(`
-    SELECT u.id, u.name, u.email, s.id AS store_id, s.name AS store_name, s.slug AS store_slug, m.role
+    SELECT u.id, u.name, u.email, s.id AS store_id, s.name AS store_name, s.slug AS store_slug,
+      s.code AS store_code, m.role
     FROM sessions se JOIN users u ON u.id = se.user_id
     JOIN memberships m ON m.user_id = u.id
     JOIN stores s ON s.id = m.store_id
@@ -112,14 +113,70 @@ async function currentUser(req) {
     ORDER BY s.id LIMIT 1`, tokenHash(token), nowIso());
   return row || null;
 }
-async function audit(storeId, userId, action, details = {}) {
-  await db.run('INSERT INTO audit_log(store_id,user_id,action,details_json) VALUES (?,?,?,?)',
+async function audit(storeId, userId, action, details = {}, runner = db) {
+  await runner.run('INSERT INTO audit_log(store_id,user_id,action,details_json) VALUES (?,?,?,?)',
     storeId, userId, action, JSON.stringify(details));
 }
 function brl(cents) { return (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
+// Estado exibível/efetivo da assinatura. Plano pago vencido NÃO apaga nada:
+// só volta a valer o limite do Grátis até renovar. A tolerância (grace)
+// mantém o plano pago ativo enquanto durar.
+function subscriptionState(sub, now = new Date()) {
+  if (!sub) {
+    return { displayStatus: 'gratis', effectivePlanCode: 'gratis', effectivePlanName: 'Grátis',
+      maxProducts: 5, daysRemaining: null, isExpired: false, periodEnd: null };
+  }
+  const storedPlan = sub.plan_code || 'gratis';
+  const storedName = sub.plan_name || storedPlan;
+  const end = sub.current_period_end ? new Date(sub.current_period_end) : null;
+  const grace = sub.grace_until ? new Date(sub.grace_until) : null;
+  const validEnd = end && !Number.isNaN(end.getTime()) ? end : null;
+  const validGrace = grace && !Number.isNaN(grace.getTime()) ? grace : null;
+  if (storedPlan === 'gratis') {
+    return { displayStatus: 'gratis', effectivePlanCode: 'gratis', effectivePlanName: 'Grátis',
+      maxProducts: sub.free_max_products ?? sub.max_products ?? 5,
+      daysRemaining: null, isExpired: false, periodEnd: null };
+  }
+  const activeUntil = [validEnd, validGrace]
+    .filter((d) => d && d.getTime() > now.getTime())
+    .sort((a, b) => b - a)[0] || null;
+  if (activeUntil && sub.status !== 'canceled') {
+    return { displayStatus: 'ativo', effectivePlanCode: storedPlan, effectivePlanName: storedName,
+      maxProducts: sub.max_products ?? null,
+      daysRemaining: Math.max(1, Math.ceil((activeUntil - now) / 86400000)),
+      isExpired: false, periodEnd: validEnd ? validEnd.toISOString() : activeUntil.toISOString() };
+  }
+  return { displayStatus: 'vencido', effectivePlanCode: 'gratis', effectivePlanName: 'Grátis',
+    maxProducts: sub.free_max_products ?? 5, daysRemaining: 0, isExpired: true,
+    periodEnd: validEnd ? validEnd.toISOString() : null };
+}
 async function getSubscription(storeId, runner = db) {
-  return runner.get(`SELECT sub.*, p.name AS plan_name, p.price_cents, p.max_products
+  const sub = await runner.get(`SELECT sub.*, p.name AS plan_name, p.price_cents, p.max_products,
+      (SELECT max_products FROM plans WHERE code='gratis') AS free_max_products
     FROM subscriptions sub JOIN plans p ON p.code = sub.plan_code WHERE sub.store_id = ?`, storeId);
+  if (!sub) return sub;
+  const state = subscriptionState(sub);
+  return { ...sub,
+    stored_plan_code: sub.plan_code, stored_plan_name: sub.plan_name,
+    effective_plan_code: state.effectivePlanCode, effective_plan_name: state.effectivePlanName,
+    display_status: state.displayStatus, days_remaining: state.daysRemaining,
+    is_expired: state.isExpired,
+    // max_products/plan_name passam a ser os EFETIVOS: é o que os limites usam.
+    max_products: state.maxProducts, plan_name: state.effectivePlanName };
+}
+// Visão enxuta da assinatura para o painel do vendedor.
+function publicSubscription(sub) {
+  if (!sub) return { plan: 'gratis', planName: 'Grátis', contractedPlan: 'gratis',
+    contractedPlanName: 'Grátis', status: 'active', displayStatus: 'gratis',
+    daysRemaining: null, currentPeriodEnd: null, maxProducts: 5 };
+  return {
+    plan: sub.effective_plan_code, planName: sub.effective_plan_name,
+    contractedPlan: sub.stored_plan_code, contractedPlanName: sub.stored_plan_name,
+    status: sub.status, displayStatus: sub.display_status,
+    daysRemaining: sub.days_remaining, isExpired: sub.is_expired,
+    priceCents: sub.price_cents, maxProducts: sub.max_products,
+    currentPeriodEnd: sub.current_period_end, graceUntil: sub.grace_until,
+  };
 }
 // Rebaixa para Grátis quem passou da tolerância (peça 9). Chamado no login/checkout e pode ir para cron.
 async function enforceGrace(storeId) {
@@ -311,6 +368,108 @@ async function productWithStock(storeId, productId, runner = db) {
     FROM products pr WHERE pr.id=? AND pr.store_id=?`, productId, storeId);
 }
 
+// ---------- Administração de lojas (dono da plataforma) ----------
+// O Pedro localiza a loja pelo código (LL-XXXXXX), confirma o pagamento que
+// recebeu fora do app (ou dá cortesia) e ativa o plano pelos dias escolhidos.
+const ACTIVATION_ORIGINS = {
+  manual: 'Ativação manual',
+  cortesia: 'Cortesia',
+  pagamento_externo: 'Pagamento confirmado fora do app',
+  pix_manual: 'Pix manual aprovado',
+  asaas: 'Pagamento confirmado (Asaas)',
+  desativacao: 'Voltou para o Grátis',
+};
+const ADMIN_STORE_SELECT = `SELECT s.id, s.code, s.name, s.slug, s.created_at,
+    u.name AS owner_name, u.email AS owner_email,
+    sub.plan_code, sub.status, sub.current_period_end, sub.grace_until,
+    p.name AS plan_name, p.price_cents, p.max_products,
+    (SELECT max_products FROM plans WHERE code='gratis') AS free_max_products,
+    (SELECT COUNT(*) FROM products pr WHERE pr.store_id=s.id) AS product_count,
+    (SELECT COUNT(*) FROM products pr WHERE pr.store_id=s.id AND pr.active=TRUE) AS active_product_count
+  FROM stores s
+  JOIN users u ON u.id = s.owner_user_id
+  LEFT JOIN subscriptions sub ON sub.store_id = s.id
+  LEFT JOIN plans p ON p.code = sub.plan_code`;
+function formatAdminStore(row, { lastPayment = null, activations = [] } = {}) {
+  const state = subscriptionState(row.plan_code ? row : null);
+  return {
+    id: row.id, code: row.code, name: row.name, slug: row.slug,
+    ownerName: row.owner_name, ownerEmail: row.owner_email,
+    plan: row.plan_code || 'gratis', planName: row.plan_name || 'Grátis',
+    effectivePlan: state.effectivePlanCode, effectivePlanName: state.effectivePlanName,
+    status: state.displayStatus, subscriptionStatus: row.status || 'active',
+    currentPeriodEnd: state.periodEnd, daysRemaining: state.daysRemaining,
+    productCount: Number(row.product_count) || 0,
+    activeProductCount: Number(row.active_product_count) || 0,
+    createdAt: row.created_at, lastPayment, activations,
+  };
+}
+async function adminStoreExtras(storeIds) {
+  // Último pagamento aprovado (Pix manual ou Asaas) e histórico de ativações.
+  const lastPaymentByStore = new Map();
+  const activationsByStore = new Map();
+  if (!storeIds.length) return { lastPaymentByStore, activationsByStore };
+  const inList = storeIds.map(() => '?').join(',');
+  const pixApproved = await db.all(`SELECT pr.store_id, pr.plan, pr.amount_cents, pr.decided_at,
+      pl.name AS plan_name FROM payment_requests pr JOIN plans pl ON pl.code=pr.plan
+    WHERE pr.status='approved' AND pr.store_id IN (${inList})
+    ORDER BY pr.decided_at DESC, pr.id DESC`, ...storeIds);
+  for (const r of pixApproved) {
+    if (!lastPaymentByStore.has(r.store_id)) {
+      lastPaymentByStore.set(r.store_id, { plan: r.plan, planName: r.plan_name,
+        amountCents: r.amount_cents, paidAt: r.decided_at, source: 'pix_manual' });
+    }
+  }
+  const confirmed = await db.all(`SELECT pay.store_id, pay.plan_code, pay.amount_cents,
+      COALESCE(pay.paid_at, pay.created_at) AS paid_at, pl.name AS plan_name
+    FROM payments pay LEFT JOIN plans pl ON pl.code=pay.plan_code
+    WHERE pay.status='confirmed' AND pay.store_id IN (${inList})
+    ORDER BY paid_at DESC, pay.id DESC`, ...storeIds);
+  for (const r of confirmed) {
+    const current = lastPaymentByStore.get(r.store_id);
+    if (!current || new Date(r.paid_at) > new Date(current.paidAt)) {
+      lastPaymentByStore.set(r.store_id, { plan: r.plan_code, planName: r.plan_name,
+        amountCents: r.amount_cents, paidAt: r.paid_at, source: 'asaas' });
+    }
+  }
+  const activations = await db.all(`SELECT pa.store_id, pa.plan_code, pa.previous_plan_code,
+      pa.days, pa.origin, pa.activated_by_email, pa.new_period_end, pa.created_at,
+      pl.name AS plan_name
+    FROM plan_activations pa LEFT JOIN plans pl ON pl.code=pa.plan_code
+    WHERE pa.store_id IN (${inList}) ORDER BY pa.id DESC`, ...storeIds);
+  for (const r of activations) {
+    const list = activationsByStore.get(r.store_id) || [];
+    if (list.length < 5) {
+      list.push({ plan: r.plan_code, planName: r.plan_name || r.plan_code,
+        previousPlan: r.previous_plan_code, days: Number(r.days) || 0,
+        origin: r.origin, originLabel: ACTIVATION_ORIGINS[r.origin] || r.origin,
+        activatedBy: r.activated_by_email, newPeriodEnd: r.new_period_end,
+        createdAt: r.created_at });
+      activationsByStore.set(r.store_id, list);
+    }
+  }
+  return { lastPaymentByStore, activationsByStore };
+}
+async function fetchAdminStore(storeId) {
+  const row = await db.get(`${ADMIN_STORE_SELECT} WHERE s.id=?`, storeId);
+  if (!row) return null;
+  const { lastPaymentByStore, activationsByStore } = await adminStoreExtras([row.id]);
+  return formatAdminStore(row, { lastPayment: lastPaymentByStore.get(row.id) || null,
+    activations: activationsByStore.get(row.id) || [] });
+}
+// Registra a ativação no histórico + auditoria, dentro da mesma transação.
+async function recordActivation(tx, { storeId, planCode, previousPlanCode, days, origin,
+  activatedByUserId = null, activatedByEmail = null, newPeriodEnd = null }) {
+  await tx.run(`INSERT INTO plan_activations
+    (store_id,plan_code,previous_plan_code,days,origin,activated_by_user_id,activated_by_email,new_period_end,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`,
+    storeId, planCode, previousPlanCode, days, origin,
+    activatedByUserId, activatedByEmail, newPeriodEnd, nowIso());
+}
+function likePattern(term) {
+  return `%${String(term).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
 async function handleApi(req, res, url) {
   const method = req.method;
   const p = url.pathname;
@@ -366,13 +525,15 @@ async function handleApi(req, res, url) {
     if (await db.get('SELECT id FROM users WHERE email=?', email)) return fail(res, 409, 'Já existe uma conta com esse e-mail.');
     let slug = slugify(storeName); let n = 1;
     while (await db.get('SELECT id FROM stores WHERE slug=?', slug)) slug = `${slugify(storeName)}-${++n}`;
+    let storeCode = generateStoreCode();
+    while (await db.get('SELECT id FROM stores WHERE code=?', storeCode)) storeCode = generateStoreCode();
     const passwordHash = hashPassword(password);
     let result;
     try {
       result = await db.transaction(async (tx) => {
         const user = await tx.run('INSERT INTO users(name,email,password_hash) VALUES (?,?,?) RETURNING id', name, email, passwordHash);
         const userId = Number(user.lastInsertRowid);
-        const store = await tx.run('INSERT INTO stores(owner_user_id,name,slug) VALUES (?,?,?) RETURNING id', userId, storeName, slug);
+        const store = await tx.run('INSERT INTO stores(owner_user_id,name,slug,code) VALUES (?,?,?,?) RETURNING id', userId, storeName, slug, storeCode);
         const storeId = Number(store.lastInsertRowid);
         await tx.run("INSERT INTO memberships(store_id,user_id,role) VALUES (?,?,'owner')", storeId, userId);
         await tx.run("INSERT INTO subscriptions(store_id,plan_code,status) VALUES (?,'gratis','active')", storeId);
@@ -388,7 +549,8 @@ async function handleApi(req, res, url) {
     await audit(storeId, userId, 'register', { email });
     const token = randomToken();
     await db.run('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (?,?,?)', userId, tokenHash(token), daysFromNowIso(30));
-    return sendJson(res, 201, { ok: true, user: { id: userId, name, email }, store: { id: storeId, name: storeName, slug } },
+    return sendJson(res, 201, { ok: true, user: { id: userId, name, email },
+      store: { id: storeId, name: storeName, slug, code: storeCode } },
       { 'Set-Cookie': sessionCookie(token, 30 * 24 * 3600) });
   }
   if (p === '/api/auth/login' && method === 'POST') {
@@ -584,6 +746,10 @@ async function handleApi(req, res, url) {
         await tx.run(`UPDATE subscriptions SET plan_code=COALESCE(pending_plan_code, plan_code), pending_plan_code=NULL,
           status='active', grace_until=NULL, current_period_end=?, updated_at=?
           WHERE store_id=?`, daysFromNowIso(30), nowIso(), payRow.store_id);
+        const activated = await tx.get('SELECT plan_code FROM subscriptions WHERE store_id=?', payRow.store_id);
+        await recordActivation(tx, { storeId: payRow.store_id,
+          planCode: activated.plan_code, previousPlanCode: null, days: 30,
+          origin: 'asaas', newPeriodEnd: daysFromNowIso(30) });
       });
       const sub = await getSubscription(payRow.store_id);
       const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', payRow.store_id);
@@ -614,8 +780,8 @@ async function handleApi(req, res, url) {
     const sub = await getSubscription(user.store_id);
     return sendJson(res, 200, { ok: true, user: { id: user.id, name: user.name, email: user.email },
       store: { id: user.store_id, name: user.store_name, slug: user.store_slug,
-        publicPath: `/loja/${user.store_slug}` },
-      subscription: { plan: sub.plan_code, planName: sub.plan_name, status: sub.status, maxProducts: sub.max_products, currentPeriodEnd: sub.current_period_end },
+        code: user.store_code, publicPath: `/loja/${user.store_slug}` },
+      subscription: publicSubscription(sub),
       paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/store' && method === 'PATCH') {
@@ -628,7 +794,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/store/settings' && method === 'GET') {
     const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
     return sendJson(res, 200, { ok: true, store: {
-      id: store.id, name: store.name, slug: store.slug,
+      id: store.id, name: store.name, slug: store.slug, code: store.code,
       publicPath: `/loja/${store.slug}`, publicUrl: `${APP_URL}/loja/${store.slug}`,
       pixKey: store.pix_key || '', pixReceiverName: store.pix_receiver_name || '',
       pixReceiverCity: store.pix_receiver_city || '', pixConfigured: storePixConfigured(store),
@@ -663,7 +829,7 @@ async function handleApi(req, res, url) {
       message: storePixConfigured(updated)
         ? 'Pix da loja salvo! Sua loja pública já pode receber pedidos. 🎉'
         : 'Configurações salvas. Sem chave Pix, a loja pública mostra os produtos, mas a compra fica indisponível.',
-      store: { id: updated.id, name: updated.name, slug: updated.slug,
+      store: { id: updated.id, name: updated.name, slug: updated.slug, code: updated.code,
         publicPath: `/loja/${updated.slug}`, publicUrl: `${APP_URL}/loja/${updated.slug}`,
         pixKey: updated.pix_key || '', pixReceiverName: updated.pix_receiver_name || '',
         pixReceiverCity: updated.pix_receiver_city || '', pixConfigured: storePixConfigured(updated) } });
@@ -904,9 +1070,8 @@ async function handleApi(req, res, url) {
       invoice_url, due_date, paid_at, created_at FROM payments
       WHERE store_id=? ORDER BY id DESC LIMIT 20`, user.store_id);
     return sendJson(res, 200, { ok: true,
-      subscription: { plan: sub.plan_code, planName: sub.plan_name, status: sub.status,
-        priceCents: sub.price_cents, maxProducts: sub.max_products,
-        currentPeriodEnd: sub.current_period_end, graceUntil: sub.grace_until },
+      subscription: publicSubscription(sub),
+      store: { id: user.store_id, name: user.store_name, slug: user.store_slug, code: user.store_code },
       payments, paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/subscription/checkout' && method === 'POST') {
@@ -1003,9 +1168,14 @@ async function handleApi(req, res, url) {
       if (Number(upd.changes) === 0) throw new Error('solicitação já decidida');
       if (approve) {
         // Mesma ativação do webhook: plano ativo por 30 dias.
+        const before = await tx.get('SELECT plan_code FROM subscriptions WHERE store_id=?', request.store_id);
         await tx.run(`UPDATE subscriptions SET plan_code=?, pending_plan_code=NULL, status='active',
           provider='pix-manual', grace_until=NULL, current_period_end=?, updated_at=?
           WHERE store_id=?`, request.plan, daysFromNowIso(30), nowIso(), request.store_id);
+        await recordActivation(tx, { storeId: request.store_id, planCode: request.plan,
+          previousPlanCode: before ? before.plan_code : null, days: 30, origin: 'pix_manual',
+          activatedByUserId: user.id, activatedByEmail: user.email,
+          newPeriodEnd: daysFromNowIso(30) });
       }
     });
     const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', request.store_id);
@@ -1018,6 +1188,156 @@ async function handleApi(req, res, url) {
       { requestId, txid: request.txid, decidedBy: user.email });
     return sendJson(res, 200, { ok: true,
       message: approve ? 'Pagamento aprovado. Plano liberado por 30 dias.' : 'Solicitação recusada.' });
+  }
+
+  // Administração de lojas: listar/buscar, ativar plano pelo código e
+  // voltar para o Grátis. Só ADMIN_EMAILS; código sozinho não autoriza nada.
+  if (p === '/api/admin/stores' && method === 'GET') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ver as lojas.');
+    if (await dbRateLimited(`admin-stores:${user.id}`, 120, 10)) {
+      return fail(res, 429, 'Muitas consultas. Aguarde alguns minutos.');
+    }
+    const q = String(url.searchParams.get('q') || '').trim().slice(0, 120);
+    const allRows = await db.all(`${ADMIN_STORE_SELECT} ORDER BY s.id DESC LIMIT 500`);
+    const summary = { total: allRows.length, free: 0, payingActive: 0, expiringIn7Days: 0, expired: 0 };
+    for (const row of allRows) {
+      const state = subscriptionState(row.plan_code ? row : null);
+      if (state.displayStatus === 'gratis') summary.free++;
+      else if (state.displayStatus === 'ativo') {
+        summary.payingActive++;
+        if (state.daysRemaining !== null && state.daysRemaining <= 7) summary.expiringIn7Days++;
+      } else summary.expired++;
+    }
+    let rows = allRows;
+    if (q) {
+      const code = normalizeStoreCode(q);
+      const pattern = likePattern(q.toLowerCase());
+      rows = await db.all(`${ADMIN_STORE_SELECT}
+        WHERE LOWER(s.name) LIKE ? ESCAPE '\\' OR LOWER(s.slug) LIKE ? ESCAPE '\\'
+          OR LOWER(u.email) LIKE ? ESCAPE '\\' OR LOWER(u.name) LIKE ? ESCAPE '\\'
+          OR s.code = ? OR LOWER(s.code) LIKE ? ESCAPE '\\'
+        ORDER BY s.id DESC LIMIT 200`,
+        pattern, pattern, pattern, pattern, code || '__sem-codigo__', pattern);
+    }
+    const { lastPaymentByStore, activationsByStore } =
+      await adminStoreExtras(rows.map((r) => r.id));
+    return sendJson(res, 200, { ok: true, summary,
+      stores: rows.map((row) => formatAdminStore(row, {
+        lastPayment: lastPaymentByStore.get(row.id) || null,
+        activations: activationsByStore.get(row.id) || [],
+      })) });
+  }
+  if ((p === '/api/admin/stores/activate' || p === '/api/admin/stores/deactivate') && method === 'POST') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ativar planos.');
+    if (await dbRateLimited(`admin-activate:${user.id}`, 60, 10)) {
+      return fail(res, 429, 'Muitas ativações em pouco tempo. Aguarde alguns minutos.');
+    }
+    const b = await readBody(req);
+    const activate = p.endsWith('/activate');
+    // Localiza por código (o fluxo do Pedro) ou pelo id vindo da lista.
+    const code = b.code !== undefined && String(b.code).trim() !== ''
+      ? normalizeStoreCode(b.code) : null;
+    if (b.code !== undefined && String(b.code).trim() !== '' && !code) {
+      return fail(res, 400, 'Código da loja inválido. Confira o formato LL-XXXXXX.');
+    }
+    const storeIdInput = Number(b.storeId);
+    if (!code && (!Number.isInteger(storeIdInput) || storeIdInput <= 0)) {
+      return fail(res, 400, 'Informe o código da loja (ex.: LL-7K9QX2).');
+    }
+    let plan = null; let days = 0; let origin = 'desativacao';
+    if (activate) {
+      plan = await db.get('SELECT * FROM plans WHERE code=?', String(b.plan || ''));
+      if (!plan || plan.code === 'gratis') {
+        return fail(res, 400, 'Escolha o plano Pro ou Loja para ativar.');
+      }
+      days = Number(b.days);
+      if (!Number.isInteger(days) || days < 1 || days > 3650) {
+        return fail(res, 400, 'Dias ativos inválidos: informe um número inteiro de 1 a 3650.');
+      }
+      origin = String(b.origin || 'manual');
+      if (!['manual', 'cortesia', 'pagamento_externo'].includes(origin)) {
+        return fail(res, 400, 'Origem inválida: use manual, cortesia ou pagamento confirmado fora do app.');
+      }
+    }
+    let outcome;
+    try {
+      outcome = await db.transaction(async (tx) => {
+        const store = code
+          ? await tx.get('SELECT * FROM stores WHERE code=?', code)
+          : await tx.get('SELECT * FROM stores WHERE id=?', storeIdInput);
+        if (!store) { const err = new Error('loja-nao-encontrada'); err.code = 'STORE_NOT_FOUND'; throw err; }
+        if (code && Number.isInteger(storeIdInput) && storeIdInput > 0 && store.id !== storeIdInput) {
+          const err = new Error('codigo-nao-confere'); err.code = 'CODE_MISMATCH'; throw err;
+        }
+        if (db.kind === 'postgres') {
+          await tx.get('SELECT id FROM subscriptions WHERE store_id=? FOR UPDATE', store.id);
+        }
+        let sub = await getSubscription(store.id, tx);
+        if (!sub) {
+          await tx.run("INSERT INTO subscriptions(store_id,plan_code,status) VALUES (?,'gratis','active')",
+            store.id);
+          sub = await getSubscription(store.id, tx);
+        }
+        const previousPlan = sub.stored_plan_code;
+        if (!activate) {
+          if (previousPlan === 'gratis') {
+            const err = new Error('ja-gratis'); err.code = 'ALREADY_FREE'; throw err;
+          }
+          await tx.run(`UPDATE subscriptions SET plan_code='gratis', pending_plan_code=NULL,
+            status='active', provider='manual-admin', grace_until=NULL,
+            current_period_end=NULL, canceled_at=?, updated_at=? WHERE store_id=?`,
+            nowIso(), nowIso(), store.id);
+          await recordActivation(tx, { storeId: store.id, planCode: 'gratis',
+            previousPlanCode: previousPlan, days: 0, origin: 'desativacao',
+            activatedByUserId: user.id, activatedByEmail: user.email, newPeriodEnd: null });
+          await audit(store.id, user.id, 'admin_plan_deactivated',
+            { code: store.code, previousPlan }, tx);
+          return { store, previousPlan, newPeriodEnd: null };
+        }
+        // Mesmo plano ainda ativo: soma os dias ao vencimento atual.
+        // Troca de plano ou plano vencido/grátis: conta a partir de hoje.
+        const now = new Date();
+        const currentEnd = sub.current_period_end ? new Date(sub.current_period_end) : null;
+        const samePlanActive = previousPlan === plan.code && sub.display_status === 'ativo'
+          && currentEnd && currentEnd.getTime() > now.getTime();
+        const base = samePlanActive ? currentEnd : now;
+        const newPeriodEnd = new Date(base.getTime() + days * 86400000).toISOString();
+        await tx.run(`UPDATE subscriptions SET plan_code=?, pending_plan_code=NULL,
+          status='active', provider='manual-admin', grace_until=NULL, canceled_at=NULL,
+          current_period_end=?, updated_at=? WHERE store_id=?`,
+          plan.code, newPeriodEnd, nowIso(), store.id);
+        await recordActivation(tx, { storeId: store.id, planCode: plan.code,
+          previousPlanCode: previousPlan, days, origin,
+          activatedByUserId: user.id, activatedByEmail: user.email, newPeriodEnd });
+        await audit(store.id, user.id, 'admin_plan_activated',
+          { code: store.code, plan: plan.code, days, origin, previousPlan, newPeriodEnd }, tx);
+        return { store, previousPlan, newPeriodEnd, renewed: samePlanActive };
+      });
+    } catch (err) {
+      if (err.code === 'STORE_NOT_FOUND') return fail(res, 404, 'Loja não encontrada. Confira o código.');
+      if (err.code === 'CODE_MISMATCH') return fail(res, 400, 'O código não confere com a loja selecionada.');
+      if (err.code === 'ALREADY_FREE') return fail(res, 409, 'Esta loja já está no plano Grátis.');
+      throw err;
+    }
+    const updated = await fetchAdminStore(outcome.store.id);
+    // Avisa o dono da loja (outbox; falha de e-mail não desfaz a ativação).
+    try {
+      const owner = await db.get('SELECT u.name, u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?',
+        outcome.store.id);
+      if (owner && activate) {
+        await queueEmail(db, { storeId: outcome.store.id, to: owner.email, template: 'plan_activated',
+          data: { storeName: outcome.store.name, planName: plan.name, days,
+            periodEnd: new Date(outcome.newPeriodEnd).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) } });
+      } else if (owner) {
+        await queueEmail(db, { storeId: outcome.store.id, to: owner.email, template: 'plan_deactivated',
+          data: { storeName: outcome.store.name, storeCode: outcome.store.code } });
+      }
+    } catch (err) { log('error', 'admin_activation_email_failed', { error: String(err.message || err) }); }
+    return sendJson(res, 200, { ok: true,
+      message: activate
+        ? `Plano ${plan.name} ${outcome.renewed ? 'renovado' : 'ativado'} para ${outcome.store.name} (${outcome.store.code}) por ${days} dia(s), até ${new Date(outcome.newPeriodEnd).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}.`
+        : `${outcome.store.name} (${outcome.store.code}) voltou para o plano Grátis.`,
+      store: updated });
   }
 
   if (p === '/api/subscription/cancel' && method === 'POST') {

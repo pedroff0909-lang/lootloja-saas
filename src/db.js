@@ -23,9 +23,29 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'lootloja.db');
 const DATABASE_URL = process.env.DATABASE_URL || '';
+
+// Código público da loja (ex.: LL-7K9QX2): curto, legível e sem caracteres
+// ambíguos (sem I, L, O, 0 e 1). Não é segredo nem autoriza acesso sozinho;
+// serve para o vendedor informar ao suporte e o admin localizar a loja.
+const STORE_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function generateStoreCode() {
+  let suffix = '';
+  for (let i = 0; i < 6; i++) {
+    suffix += STORE_CODE_ALPHABET[crypto.randomInt(STORE_CODE_ALPHABET.length)];
+  }
+  return `LL-${suffix}`;
+}
+// Aceita o que uma pessoa digitaria: LL-7K9QX2, ll7k9qx2 ou só 7K9QX2.
+function normalizeStoreCode(value) {
+  const compact = String(value || '').trim().toUpperCase().replace(/[\s-]/g, '');
+  const suffix = compact.startsWith('LL') && compact.length === 8 ? compact.slice(2) : compact;
+  if (suffix.length !== 6 || ![...suffix].every((c) => STORE_CODE_ALPHABET.includes(c))) return null;
+  return `LL-${suffix}`;
+}
 
 const PLANS = [
   ['gratis', 'Grátis', 0, 5, 'Até 5 produtos para começar'],
@@ -47,6 +67,7 @@ const SQLITE_SCHEMA = `
     owner_user_id INTEGER NOT NULL REFERENCES users(id),
     name TEXT NOT NULL,
     slug TEXT NOT NULL UNIQUE,
+    code TEXT UNIQUE,
     pix_key TEXT,
     pix_receiver_name TEXT,
     pix_receiver_city TEXT,
@@ -208,6 +229,19 @@ const SQLITE_SCHEMA = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
+  CREATE TABLE IF NOT EXISTS plan_activations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    plan_code TEXT NOT NULL REFERENCES plans(code),
+    previous_plan_code TEXT REFERENCES plans(code),
+    days INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL CHECK (origin IN ('manual','cortesia','pagamento_externo','pix_manual','asaas','desativacao')),
+    activated_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    activated_by_email TEXT,
+    new_period_end TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
 `;
 
 function createSqliteDb(dbPath = DB_PATH) {
@@ -232,6 +266,22 @@ function createSqliteDb(dbPath = DB_PATH) {
   addColumn('stores', 'pix_key', 'pix_key TEXT');
   addColumn('stores', 'pix_receiver_name', 'pix_receiver_name TEXT');
   addColumn('stores', 'pix_receiver_city', 'pix_receiver_city TEXT');
+  addColumn('stores', 'code', 'code TEXT');
+  raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code
+    ON stores(code) WHERE code IS NOT NULL AND code <> ''`);
+  // Lojas antigas ganham código na primeira abertura (migração idempotente).
+  for (const store of raw.prepare(
+    "SELECT id FROM stores WHERE code IS NULL OR code='' ORDER BY id").all()) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        raw.prepare("UPDATE stores SET code=? WHERE id=? AND (code IS NULL OR code='')")
+          .run(generateStoreCode(), store.id);
+        break;
+      } catch (err) {
+        if (!/unique/i.test(String(err.message || err)) || attempt === 49) throw err;
+      }
+    }
+  }
   addColumn('customers', 'whatsapp', 'whatsapp TEXT');
   addColumn('orders', 'access_token_hash', 'access_token_hash TEXT');
   addColumn('orders', 'txid', 'txid TEXT');
@@ -290,6 +340,7 @@ const PG_SCHEMA = `
     owner_user_id bigint NOT NULL REFERENCES users(id),
     name text NOT NULL,
     slug text NOT NULL UNIQUE,
+    code text UNIQUE,
     pix_key text,
     pix_receiver_name text,
     pix_receiver_city text,
@@ -299,6 +350,8 @@ const PG_SCHEMA = `
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS code text;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -472,6 +525,19 @@ const PG_SCHEMA = `
     created_at timestamptz NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
+  CREATE TABLE IF NOT EXISTS plan_activations (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    plan_code text NOT NULL REFERENCES plans(code),
+    previous_plan_code text REFERENCES plans(code),
+    days integer NOT NULL DEFAULT 0,
+    origin text NOT NULL CHECK (origin IN ('manual','cortesia','pagamento_externo','pix_manual','asaas','desativacao')),
+    activated_by_user_id bigint REFERENCES users(id) ON DELETE SET NULL,
+    activated_by_email text,
+    new_period_end timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
 `;
 
 // RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
@@ -496,6 +562,7 @@ const PG_RLS = `
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;
 `;
 
 function toPgPlaceholders(sql) {
@@ -537,6 +604,21 @@ function createPostgresDb(connectionString = DATABASE_URL) {
             await client.query(
               'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(code) DO NOTHING',
               plan);
+          }
+          // Lojas antigas ganham código (idempotente; a trava acima evita
+          // duas instâncias frias gerando ao mesmo tempo).
+          const missing = await client.query(
+            "SELECT id FROM stores WHERE code IS NULL OR code='' ORDER BY id");
+          for (const store of missing.rows) {
+            for (let attempt = 0; attempt < 50; attempt++) {
+              const code = generateStoreCode();
+              const exists = await client.query('SELECT id FROM stores WHERE code=$1', [code]);
+              if (exists.rows.length) continue;
+              await client.query(
+                "UPDATE stores SET code=$1 WHERE id=$2 AND (code IS NULL OR code='')",
+                [code, store.id]);
+              break;
+            }
           }
           await client.query('COMMIT');
         } catch (err) {
@@ -605,4 +687,4 @@ function getDb() {
 // Compatibilidade com o nome antigo (scripts e testes).
 function openDb() { return getDb(); }
 
-module.exports = { getDb, openDb, createSqliteDb, createPostgresDb, DB_PATH, DATABASE_URL };
+module.exports = { getDb, openDb, createSqliteDb, createPostgresDb, generateStoreCode, normalizeStoreCode, DB_PATH, DATABASE_URL };

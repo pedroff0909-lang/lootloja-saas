@@ -117,6 +117,26 @@ async function runAnalytics({ config = null, dnt = false } = {}) {
   return { sandbox, createdScripts, insertedScripts, fetchCalls: () => fetchCalls };
 }
 
+// Força o vencimento de uma assinatura direto no banco (simula o tempo passar).
+async function setPeriodEndByStoreCode(code, iso) {
+  if (process.env.TEST_DATABASE_URL) {
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(`UPDATE subscriptions SET current_period_end=$1
+        WHERE store_id=(SELECT id FROM stores WHERE code=$2)`, [iso, code]);
+    } finally { await client.end(); }
+    return;
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(dbPath);
+  try {
+    sqlite.prepare(`UPDATE subscriptions SET current_period_end=?
+      WHERE store_id=(SELECT id FROM stores WHERE code=?)`).run(iso, code);
+  } finally { sqlite.close(); }
+}
+
 const run = Date.now().toString(36);
 const ANA = `ana-${run}@teste.com`; const BETO = `beto-${run}@teste.com`; const CLIENTE = `cliente-${run}@teste.com`;
 
@@ -171,6 +191,33 @@ async function main() {
     assert.strictEqual(comDnt.fetchCalls(), 0, 'Do Not Track: nem busca a config');
     assert.strictEqual(comDnt.createdScripts.length, 0, 'Do Not Track: nenhum script externo');
     ok('PostHog sem chave/DNT: nenhum script externo e app funciona igual');
+
+    // Migração: loja antiga (banco sem coluna code) ganha código ao abrir.
+    {
+      const { DatabaseSync } = require('node:sqlite');
+      const oldPath = path.join(tmp, 'antigo.db');
+      const old = new DatabaseSync(oldPath);
+      old.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+          email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE stores (id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner_user_id INTEGER NOT NULL REFERENCES users(id), name TEXT NOT NULL,
+          slug TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+        INSERT INTO users(name,email,password_hash) VALUES ('Antigo','antigo@teste.com','x');
+        INSERT INTO stores(owner_user_id,name,slug) VALUES (1,'Loja Antiga','loja-antiga');`);
+      old.close();
+      const { createSqliteDb } = require('../src/db');
+      const migrated = createSqliteDb(oldPath);
+      const oldStore = await migrated.get('SELECT code FROM stores WHERE slug=?', 'loja-antiga');
+      assert.match(oldStore.code, /^LL-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/);
+      await migrated.close();
+      // Reabrir não troca o código (idempotente).
+      const again = createSqliteDb(oldPath);
+      assert.strictEqual((await again.get('SELECT code FROM stores WHERE slug=?', 'loja-antiga')).code,
+        oldStore.code);
+      await again.close();
+      ok('loja antiga ganha código na migração e ele não muda ao reabrir');
+    }
 
     const a = client(); const b = client();
     let r = await a('/api/auth/register', post({ name: 'Ana', storeName: 'Loja da Ana', email: ANA, password: 'senha12345' }));
@@ -800,6 +847,170 @@ async function main() {
       r = await davi('/api/payment-requests');
       assert.strictEqual(r.data.requests[0].status, 'rejected');
       ok('admin recusa e o plano NÃO libera');
+
+      // ---------- Admin de lojas: código, ativação manual e dias ----------
+      const codeRe = /^LL-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
+      const adminMe = (await admin('/api/me')).data;
+      const carlaMe = (await carla('/api/me')).data;
+      let daviMe = (await davi('/api/me')).data;
+      for (const me of [adminMe, carlaMe, daviMe]) assert.match(me.store.code, codeRe);
+      assert.strictEqual(new Set([adminMe.store.code, carlaMe.store.code, daviMe.store.code]).size, 3,
+        'código único por loja');
+      assert.strictEqual((await davi('/api/store/settings')).data.store.code, daviMe.store.code,
+        'vendedor vê o código nas configurações');
+      assert.strictEqual(daviMe.subscription.displayStatus, 'gratis');
+      assert.strictEqual(daviMe.subscription.daysRemaining, null);
+      ok('cada loja tem código LL-XXXXXX único e o vendedor vê o próprio');
+
+      // Não-admin não lista, não ativa, não desativa.
+      r = await davi('/api/admin/stores');
+      assert.strictEqual(r.status, 403);
+      r = await davi('/api/admin/stores/activate',
+        post({ code: daviMe.store.code, plan: 'pro', days: 30, origin: 'cortesia' }));
+      assert.strictEqual(r.status, 403, 'vendedor não ativa o próprio plano pelo código');
+      r = await davi('/api/admin/stores/deactivate', post({ code: carlaMe.store.code }));
+      assert.strictEqual(r.status, 403);
+      assert.strictEqual((await davi('/api/me')).data.subscription.plan, 'gratis');
+      ok('não-admin recebe 403 em listar/ativar/desativar lojas');
+
+      // Lista com resumo, status e último pagamento aprovado.
+      r = await admin('/api/admin/stores');
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.ok(r.data.summary.total >= 3);
+      assert.ok(r.data.summary.payingActive >= 1, 'Carla pagante ativa no resumo');
+      assert.ok(r.data.summary.free >= 1, 'Davi grátis no resumo');
+      const carlaRow = r.data.stores.find((x) => x.code === carlaMe.store.code);
+      assert.ok(carlaRow, 'Carla na lista admin');
+      assert.strictEqual(carlaRow.plan, 'pro');
+      assert.strictEqual(carlaRow.status, 'ativo');
+      assert.ok(carlaRow.daysRemaining >= 29 && carlaRow.daysRemaining <= 30);
+      assert.strictEqual(carlaRow.ownerEmail, CARLA);
+      assert.ok(carlaRow.lastPayment && carlaRow.lastPayment.amountCents === 2990
+        && carlaRow.lastPayment.plan === 'pro', 'último pagamento aprovado da Carla');
+      assert.ok(carlaRow.activations.some((a) => a.origin === 'pix_manual'),
+        'aprovação Pix entra no histórico de ativações');
+      assert.ok(!JSON.stringify(r.data).includes('password_hash'));
+      ok('lista admin: resumo, status, dias restantes e último pagamento');
+
+      // Busca por código (sem hífen/minúsculo), e-mail, nome e slug.
+      const daviSuffix = daviMe.store.code.slice(3).toLowerCase();
+      for (const q of [daviSuffix, daviMe.store.code, DAVI, 'Loja do Davi', daviMe.store.slug]) {
+        r = await admin(`/api/admin/stores?q=${encodeURIComponent(q)}`);
+        assert.strictEqual(r.status, 200);
+        assert.ok(r.data.stores.some((x) => x.code === daviMe.store.code), `busca por ${q} acha o Davi`);
+      }
+      r = await admin('/api/admin/stores?q=nao-existe-xyz');
+      assert.strictEqual(r.data.stores.length, 0);
+      ok('busca admin por código, e-mail, nome e slug');
+
+      // Validações da ativação.
+      for (const body of [
+        { code: daviMe.store.code, plan: 'gratis', days: 30 },
+        { code: daviMe.store.code, plan: 'pro', days: 0 },
+        { code: daviMe.store.code, plan: 'pro', days: 3651 },
+        { code: daviMe.store.code, plan: 'pro', days: 1.5 },
+        { code: daviMe.store.code, plan: 'pro', days: 30, origin: 'hack' },
+        { code: 'LL-000000', plan: 'pro', days: 30 },
+        { plan: 'pro', days: 30 },
+      ]) {
+        r = await admin('/api/admin/stores/activate', post(body));
+        assert.strictEqual(r.status, 400, JSON.stringify(body));
+      }
+      r = await admin('/api/admin/stores/activate',
+        post({ code: 'LL-ZZZZZZ', plan: 'pro', days: 30 }));
+      assert.strictEqual(r.status, 404, 'código bem-formado mas inexistente é 404');
+      ok('ativação valida plano, dias (1–3650), origem e código');
+
+      // Ativar pelo código: Pro por 7 dias de cortesia.
+      const beforeActivate = Date.now();
+      r = await admin('/api/admin/stores/activate',
+        post({ code: daviMe.store.code.toLowerCase(), plan: 'pro', days: 7, origin: 'cortesia' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.store.plan, 'pro');
+      assert.strictEqual(r.data.store.status, 'ativo');
+      assert.strictEqual(r.data.store.daysRemaining, 7);
+      assert.ok(r.data.store.activations[0].origin === 'cortesia'
+        && r.data.store.activations[0].days === 7
+        && r.data.store.activations[0].activatedBy === ADMIN, 'histórico registra quem ativou');
+      daviMe = (await davi('/api/me')).data;
+      assert.strictEqual(daviMe.subscription.plan, 'pro');
+      assert.strictEqual(daviMe.subscription.displayStatus, 'ativo');
+      assert.strictEqual(daviMe.subscription.daysRemaining, 7);
+      assert.strictEqual(daviMe.subscription.maxProducts, 100);
+      const adminOutbox = (await admin('/api/dev/outbox')).data.emails;
+      assert.ok(adminOutbox.some((e) => e.template === 'plan_activated' && e.to_email === DAVI),
+        'dono da loja é avisado da ativação por e-mail (outbox)');
+      ok('admin ativa Pro por 7 dias pelo código (cortesia)');
+
+      // Renovar o MESMO plano soma dias ao vencimento atual (7 + 30 = 37).
+      r = await admin('/api/admin/stores/activate',
+        post({ code: daviMe.store.code, plan: 'pro', days: 30, origin: 'pagamento_externo' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      const endAfterRenew = new Date(r.data.store.currentPeriodEnd).getTime();
+      const daysAfterRenew = (endAfterRenew - beforeActivate) / 86400000;
+      assert.ok(daysAfterRenew > 36.5 && daysAfterRenew < 37.5,
+        `renovação soma dias (foi ${daysAfterRenew.toFixed(2)})`);
+      assert.strictEqual(r.data.store.daysRemaining, 37);
+      ok('renovar o mesmo plano soma os dias ao vencimento');
+
+      // Trocar de plano conta a partir de hoje (não soma ao vencimento antigo).
+      r = await admin('/api/admin/stores/activate',
+        post({ code: daviMe.store.code, plan: 'loja', days: 10, origin: 'manual' }));
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.store.plan, 'loja');
+      assert.strictEqual(r.data.store.daysRemaining, 10);
+      assert.strictEqual((await davi('/api/me')).data.subscription.maxProducts, null,
+        'plano Loja é ilimitado');
+      ok('trocar de plano vale a partir de hoje');
+
+      // Voltar para o Grátis (e repetir dá 409).
+      r = await admin('/api/admin/stores/deactivate', post({ code: daviMe.store.code }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.store.plan, 'gratis');
+      assert.strictEqual(r.data.store.status, 'gratis');
+      assert.strictEqual(r.data.store.daysRemaining, null);
+      assert.ok(r.data.store.activations[0].origin === 'desativacao');
+      r = await admin('/api/admin/stores/deactivate', post({ code: daviMe.store.code }));
+      assert.strictEqual(r.status, 409, 'já está no Grátis');
+      daviMe = (await davi('/api/me')).data;
+      assert.strictEqual(daviMe.subscription.displayStatus, 'gratis');
+      assert.strictEqual(daviMe.subscription.maxProducts, 5);
+      ok('admin volta a loja para o Grátis com histórico');
+
+      // Vencido se comporta como Grátis nos limites, sem apagar produtos.
+      r = await admin('/api/admin/stores/activate',
+        post({ code: daviMe.store.code, plan: 'pro', days: 30, origin: 'pagamento_externo' }));
+      assert.strictEqual(r.status, 200);
+      for (let i = 1; i <= 6; i++) {
+        r = await davi('/api/products', post({ name: `Produto Davi ${i}`, priceCents: 1000 }));
+        assert.strictEqual(r.status, 201, `produto ${i} no Pro`);
+      }
+      await setPeriodEndByStoreCode(daviMe.store.code,
+        new Date(Date.now() - 86400000).toISOString());
+      daviMe = (await davi('/api/me')).data;
+      assert.strictEqual(daviMe.subscription.contractedPlan, 'pro');
+      assert.strictEqual(daviMe.subscription.displayStatus, 'vencido');
+      assert.strictEqual(daviMe.subscription.plan, 'gratis', 'efetivo volta a ser Grátis');
+      assert.strictEqual(daviMe.subscription.maxProducts, 5);
+      assert.strictEqual(daviMe.subscription.daysRemaining, 0);
+      r = await davi('/api/products');
+      assert.strictEqual(r.data.products.length, 6, 'produtos não são apagados no vencimento');
+      r = await davi('/api/products', post({ name: 'Produto Davi 7', priceCents: 1000 }));
+      assert.strictEqual(r.status, 403, 'vencido barra produto acima do limite do Grátis');
+      assert.match(r.data.error, /Limite do plano Grátis/);
+      r = await admin(`/api/admin/stores?q=${encodeURIComponent(daviMe.store.code)}`);
+      assert.strictEqual(r.data.stores[0].status, 'vencido', 'lista admin mostra vencido');
+      assert.ok(r.data.summary.expired >= 1);
+      ok('plano vencido volta aos limites do Grátis sem apagar produtos');
+
+      // Reativar plano vencido conta de hoje e libera o limite de novo.
+      r = await admin('/api/admin/stores/activate',
+        post({ code: daviMe.store.code, plan: 'pro', days: 30, origin: 'pagamento_externo' }));
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.store.daysRemaining, 30);
+      r = await davi('/api/products', post({ name: 'Produto Davi 7', priceCents: 1000 }));
+      assert.strictEqual(r.status, 201, 'reativado volta a cadastrar');
+      ok('reativar vencido conta os dias a partir de hoje');
     } finally {
       pixServer.kill('SIGTERM');
     }

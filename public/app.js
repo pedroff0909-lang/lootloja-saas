@@ -53,6 +53,7 @@ function showSection(name) {
   $$('[data-panel]').forEach((sec) => { sec.hidden = sec.dataset.panel !== name; });
   if (name === 'orders') loadOrders();
   if (name === 'settings') loadSettings();
+  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); }
 }
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
@@ -338,6 +339,173 @@ async function loadAdminRequests() {
   } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
 }
 
+/* ----- Administração: lojas, códigos e ativação de plano ----- */
+let currentStoreCode = '';
+function renderStoreCode(code) {
+  if (!code) return;
+  currentStoreCode = code;
+  for (const id of ['#storeCodeOverview', '#storeCodeSettings']) {
+    const el = $(id); if (el) el.textContent = code;
+  }
+}
+$$('[data-copy-store-code]').forEach((btn) => btn.addEventListener('click', async () => {
+  if (!currentStoreCode) { msg('Código da loja ainda carregando. Tente de novo.', 'error'); return; }
+  try { await navigator.clipboard.writeText(currentStoreCode); msg(`Código ${currentStoreCode} copiado! 📋`); }
+  catch { msg(`Seu código é ${currentStoreCode}. Copie manualmente.`, 'error'); }
+}));
+const fmtDate = (iso) => iso
+  ? new Date(iso).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—';
+const fmtDateTime = (iso) => iso
+  ? new Date(iso).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—';
+// Texto do plano para o vendedor: atual, status, dias restantes/vencimento.
+function planStatusText(sub) {
+  if (!sub || sub.displayStatus === 'gratis') {
+    return 'Plano Grátis · sem vencimento · até 5 produtos';
+  }
+  if (sub.displayStatus === 'vencido') {
+    return `Plano ${sub.contractedPlanName} vencido${sub.currentPeriodEnd ? ` em ${fmtDate(sub.currentPeriodEnd)}` : ''} · valem os limites do Grátis até renovar`;
+  }
+  const dias = sub.daysRemaining === 1 ? '1 dia restante' : `${sub.daysRemaining} dias restantes`;
+  return `Plano ${sub.contractedPlanName} ativo · ${dias} · vence em ${fmtDate(sub.currentPeriodEnd)}`;
+}
+function renderPlanStatus(sub) {
+  const text = planStatusText(sub);
+  $('#planInfo').textContent = text;
+  $('#planDetails').textContent = sub && sub.displayStatus === 'vencido'
+    ? 'Seus produtos continuam cadastrados. Renove para voltar ao limite do plano pago.'
+    : 'Informe o código da sua loja ao suporte para ativar ou renovar.';
+  const banner = $('#planStatusPlans');
+  banner.textContent = text;
+  banner.classList.toggle('expired', Boolean(sub && sub.displayStatus === 'vencido'));
+  markCurrentPlan(sub ? sub.plan : 'gratis');
+}
+
+function showAdminTab(name) {
+  $$('[data-admin-tab]').forEach((tab) => {
+    const active = tab.dataset.adminTab === name;
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+  });
+  $$('[data-admin-panel]').forEach((panel) => { panel.hidden = panel.dataset.adminPanel !== name; });
+  if (name === 'stores') loadAdminStores();
+  if (name === 'approvals') loadAdminRequests();
+}
+$$('[data-admin-tab]').forEach((tab) =>
+  tab.addEventListener('click', () => showAdminTab(tab.dataset.adminTab)));
+
+let adminStoresCache = [];
+let adminSearchQuery = '';
+const adminStatusLabel = { gratis: '🆓 Grátis', ativo: '✅ Ativo', vencido: '⏰ Vencido' };
+function renderAdminSummary(summary) {
+  if (!summary) { $('#adminSummary').innerHTML = ''; return; }
+  $('#adminSummary').innerHTML = [
+    ['🏪', summary.total, 'lojas no total'],
+    ['🆓', summary.free, 'no plano Grátis'],
+    ['👑', summary.payingActive, 'pagantes ativas'],
+    ['⏰', summary.expiringIn7Days, 'vencendo em 7 dias'],
+  ].map(([icon, value, label]) => `
+    <article class="stat-card"><p><strong>${escapeHtml(value)}</strong>${icon} ${escapeHtml(label)}</p></article>`).join('');
+}
+function renderAdminStores(stores) {
+  adminStoresCache = stores;
+  const el = $('#adminStores');
+  el.innerHTML = stores.length ? stores.map((st) => `
+    <article class="request-card admin-store-card">
+      <div class="admin-store-head">
+        <strong>${escapeHtml(st.name)}</strong>
+        <span class="status-chip ${escapeHtml(st.status)}">${escapeHtml(adminStatusLabel[st.status] || st.status)}</span>
+      </div>
+      <div class="admin-store-meta">
+        <span>Código: <code>${escapeHtml(st.code || '—')}</code> · /loja/${escapeHtml(st.slug)}</span>
+        <span class="ph-mask">Dono: ${escapeHtml(st.ownerName)} (${escapeHtml(st.ownerEmail)})</span>
+        <span>Plano: <strong>${escapeHtml(st.planName)}</strong>${
+          st.status === 'ativo' ? ` · ${escapeHtml(st.daysRemaining)} dia(s) restantes · vence em ${escapeHtml(fmtDate(st.currentPeriodEnd))}`
+          : st.status === 'vencido' ? ` · venceu em ${escapeHtml(fmtDate(st.currentPeriodEnd))} · limites do Grátis`
+          : ' · sem vencimento'}</span>
+        <span>${escapeHtml(st.productCount)} produto(s) (${escapeHtml(st.activeProductCount)} ativo(s)) · loja criada em ${escapeHtml(fmtDate(st.createdAt))}</span>
+        ${st.lastPayment ? `<span>Último pagamento aprovado: ${escapeHtml(st.lastPayment.planName || st.lastPayment.plan)} · ${brl(st.lastPayment.amountCents)} · ${escapeHtml(fmtDateTime(st.lastPayment.paidAt))}</span>` : '<span>Nenhum pagamento aprovado ainda.</span>'}
+      </div>
+      ${st.activations && st.activations.length ? `
+      <details>
+        <summary>Histórico de ativações</summary>
+        ${st.activations.map((a) => `<div>• ${escapeHtml(fmtDateTime(a.createdAt))} — ${escapeHtml(a.planName)}${a.days ? ` por ${escapeHtml(a.days)} dia(s)` : ''} · ${escapeHtml(a.originLabel)}${a.activatedBy ? ` · por <span class="ph-mask">${escapeHtml(a.activatedBy)}</span>` : ''}${a.newPeriodEnd ? ` · até ${escapeHtml(fmtDate(a.newPeriodEnd))}` : ''}</div>`).join('')}
+      </details>` : ''}
+      <div class="row">
+        <button type="button" class="btn-primary" data-admin-activate-store="${escapeHtml(st.id)}">Ativar / renovar</button>
+        ${st.plan !== 'gratis' ? `<button type="button" class="btn-ghost danger" data-admin-deactivate-store="${escapeHtml(st.id)}">Voltar para o Grátis</button>` : ''}
+      </div>
+    </article>`).join('')
+    : '<p class="section-sub">Nenhuma loja encontrada com essa busca.</p>';
+  el.querySelectorAll('[data-admin-activate-store]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const st = adminStoresCache.find((x) => String(x.id) === btn.dataset.adminActivateStore);
+      if (!st) return;
+      $('#adminStoreCode').value = st.code || '';
+      if (st.plan === 'pro' || st.plan === 'loja') $('#adminPlan').value = st.plan;
+      $('#adminActivateForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      $('#adminDays').focus();
+      msg(`Loja ${st.name} (${st.code}) selecionada. Escolha plano e dias e confirme.`);
+    }));
+  el.querySelectorAll('[data-admin-deactivate-store]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const st = adminStoresCache.find((x) => String(x.id) === btn.dataset.adminDeactivateStore);
+      if (!st) return;
+      if (!confirm(`Voltar ${st.name} (${st.code}) para o plano Grátis agora? Os produtos continuam cadastrados.`)) return;
+      try {
+        const d = await api('/api/admin/stores/deactivate',
+          { method: 'POST', body: JSON.stringify({ code: st.code, storeId: st.id }) });
+        msg(d.message); loadAdminStores(); refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+}
+async function loadAdminStores() {
+  const el = $('#adminStores');
+  if (!el) return;
+  try {
+    const query = adminSearchQuery ? `?q=${encodeURIComponent(adminSearchQuery)}` : '';
+    const d = await api(`/api/admin/stores${query}`);
+    renderAdminSummary(d.summary);
+    renderAdminStores(d.stores);
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+function markDaysPreset() {
+  const days = $('#adminDays').value;
+  $$('[data-days-preset]').forEach((btn) =>
+    btn.setAttribute('aria-pressed', String(btn.dataset.daysPreset === days)));
+}
+$$('[data-days-preset]').forEach((btn) => btn.addEventListener('click', () => {
+  $('#adminDays').value = btn.dataset.daysPreset;
+  markDaysPreset();
+}));
+$('#adminDays').addEventListener('input', markDaysPreset);
+markDaysPreset();
+$('#adminActivateForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const d = formData(e.target);
+  const code = String(d.code || '').trim().toUpperCase();
+  const planName = d.plan === 'loja' ? 'Loja' : 'Pro';
+  const originLabel = $('#adminOrigin').selectedOptions[0].textContent;
+  if (!confirm(`Ativar o plano ${planName} por ${d.days} dia(s) para a loja ${code}?\nOrigem: ${originLabel}.`)) return;
+  try {
+    const result = await api('/api/admin/stores/activate', { method: 'POST',
+      body: JSON.stringify({ code, plan: d.plan, days: Number(d.days), origin: d.origin }) });
+    msg(result.message);
+    adminSearchQuery = '';
+    $('#adminSearchInput').value = '';
+    loadAdminStores(); refresh();
+  } catch (err) { msg(err.message, 'error'); }
+});
+$('#adminSearchForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  adminSearchQuery = $('#adminSearchInput').value.trim();
+  loadAdminStores();
+});
+$('#adminSearchClear').addEventListener('click', () => {
+  adminSearchQuery = '';
+  $('#adminSearchInput').value = '';
+  loadAdminStores();
+});
+
 /* ----- Loja pública: link, pedidos e configurações Pix ----- */
 let storeSettings = null;
 function renderStoreLink() {
@@ -383,6 +551,7 @@ async function loadSettings() {
     form.elements.pixKey.value = d.store.pixKey || '';
     form.elements.pixReceiverName.value = d.store.pixReceiverName || '';
     form.elements.pixReceiverCity.value = d.store.pixReceiverCity || '';
+    renderStoreCode(d.store.code);
     renderStoreLink();
   } catch { /* painel segue sem configurações carregadas */ }
 }
@@ -391,6 +560,7 @@ $('#settingsForm').addEventListener('submit', async (e) => {
   try {
     const d = await api('/api/store/settings', { method: 'PATCH', body: JSON.stringify(formData(e.target)) });
     storeSettings = d.store;
+    renderStoreCode(d.store.code);
     renderStoreLink();
     msg(d.message);
     refresh();
@@ -453,8 +623,8 @@ async function refresh() {
     }
     $('#auth').hidden = true; $('#panel').hidden = false;
     $('#hello').textContent = `Olá, ${me.user.name} 👋`;
-    $('#planInfo').textContent = `Plano ${me.subscription.planName} · ${me.subscription.status} — loja ${me.store.name}`;
-    markCurrentPlan(me.subscription.planName);
+    renderPlanStatus(me.subscription);
+    renderStoreCode(me.store.code);
     $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Modo teste'
       : me.paymentMode === 'pix-manual' ? '💚 Pix manual' : `Pagamento: Asaas ${me.paymentMode}`;
     $('#adminNav').hidden = !me.isAdmin;
