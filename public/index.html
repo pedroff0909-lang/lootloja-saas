@@ -3,56 +3,188 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070b1a">
 <title>LootLoja — sua loja de jogos</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<header class="topbar">
+  <a class="logo" href="./" aria-label="LootLoja — início">
+    <span class="logo-mark" aria-hidden="true">🎮</span>
+    <span class="logo-text">Loot<em>Loja</em></span>
+  </a>
+  <p id="mode" class="badge" role="status"></p>
+</header>
+
 <main>
-  <header><h1>🎮 LootLoja</h1><p>Sua loja profissional para vender jogos, códigos e itens digitais.</p>
-  <p id="mode" class="badge"></p></header>
+  <!-- ===== Autenticação ===== -->
+  <div id="auth" class="auth-wrap">
+    <section class="hero" aria-label="Sobre a LootLoja">
+      <p class="hero-kicker">SaaS para vendedores de jogos</p>
+      <h1>Sua loja de games, <span class="grad">profissional</span> e sem comissão.</h1>
+      <p class="hero-sub">Venda códigos, contas e itens digitais com entrega automática e fique com 100% do que vender.</p>
+      <ul class="hero-points">
+        <li><span aria-hidden="true">💸</span><strong>0% de comissão</strong><small>Você paga só a assinatura</small></li>
+        <li><span aria-hidden="true">⚡</span><strong>Entrega automática</strong><small>Código enviado na hora da compra</small></li>
+        <li><span aria-hidden="true">🚀</span><strong>Planos a partir de R$ 29,90</strong><small>Comece grátis, evolua quando vender</small></li>
+      </ul>
+    </section>
 
-  <section id="auth">
-    <h2>Entrar ou criar conta</h2>
-    <form id="registerForm">
-      <input name="name" placeholder="Seu nome" required>
-      <input name="storeName" placeholder="Nome da sua loja" required>
-      <input name="email" type="email" placeholder="E-mail" required>
-      <input name="password" type="password" placeholder="Senha (mín. 8 caracteres)" required>
-      <button>Criar conta grátis</button>
-    </form>
-    <form id="loginForm">
-      <input name="email" type="email" placeholder="E-mail" required>
-      <input name="password" type="password" placeholder="Senha" required>
-      <button>Entrar</button>
-    </form>
-    <form id="forgotForm">
-      <input name="email" type="email" placeholder="E-mail para recuperar senha" required>
-      <button class="ghost">Recuperar senha</button>
-    </form>
-    <form id="resetForm" hidden>
-      <input name="password" type="password" placeholder="Nova senha (mín. 8)" required>
-      <button>Salvar nova senha</button>
-    </form>
-  </section>
+    <section class="auth-card" aria-label="Acesso à sua loja">
+      <div class="tabs" role="tablist" aria-label="Entrar ou criar conta">
+        <button type="button" role="tab" id="tab-register" aria-controls="registerForm" aria-selected="true" data-auth-tab="registerForm">Criar conta</button>
+        <button type="button" role="tab" id="tab-login" aria-controls="loginForm" aria-selected="false" tabindex="-1" data-auth-tab="loginForm">Entrar</button>
+        <button type="button" role="tab" id="tab-forgot" aria-controls="forgotForm" aria-selected="false" tabindex="-1" data-auth-tab="forgotForm">Recuperar senha</button>
+      </div>
 
-  <section id="panel" hidden>
-    <h2 id="hello"></h2>
-    <p id="planInfo"></p>
-    <div class="row">
-      <button data-plan="pro">Assinar Pro — R$ 29,90/mês</button>
-      <button data-plan="loja">Assinar Loja — R$ 59,90/mês</button>
-      <button id="cancelPlan" class="ghost">Cancelar assinatura</button>
-      <button id="logout" class="ghost">Sair</button>
+      <form id="registerForm" role="tabpanel" aria-labelledby="tab-register">
+        <h2>Crie sua loja grátis</h2>
+        <label>Seu nome
+          <input name="name" placeholder="Ex.: Pedro" autocomplete="name" required>
+        </label>
+        <label>Nome da sua loja
+          <input name="storeName" placeholder="Ex.: Pedro Games" required>
+        </label>
+        <label>E-mail
+          <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
+        </label>
+        <label>Senha
+          <input name="password" type="password" placeholder="Mínimo 8 caracteres" autocomplete="new-password" required>
+        </label>
+        <button class="btn-primary">Criar conta grátis</button>
+        <p class="form-hint">Sem cartão. Você começa no plano Grátis.</p>
+      </form>
+
+      <form id="loginForm" role="tabpanel" aria-labelledby="tab-login" hidden>
+        <h2>Bem-vindo de volta</h2>
+        <label>E-mail
+          <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
+        </label>
+        <label>Senha
+          <input name="password" type="password" placeholder="Sua senha" autocomplete="current-password" required>
+        </label>
+        <button class="btn-primary">Entrar na minha loja</button>
+      </form>
+
+      <form id="forgotForm" role="tabpanel" aria-labelledby="tab-forgot" hidden>
+        <h2>Recuperar senha</h2>
+        <p class="form-hint">Informe seu e-mail e enviamos um link para criar uma nova senha.</p>
+        <label>E-mail
+          <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
+        </label>
+        <button class="btn-primary">Enviar link de recuperação</button>
+      </form>
+
+      <form id="resetForm" hidden>
+        <h2>Criar nova senha</h2>
+        <label>Nova senha
+          <input name="password" type="password" placeholder="Mínimo 8 caracteres" autocomplete="new-password" required>
+        </label>
+        <button class="btn-primary">Salvar nova senha</button>
+      </form>
+    </section>
+  </div>
+
+  <!-- ===== Painel logado ===== -->
+  <section id="panel" class="panel" hidden aria-label="Painel da loja">
+    <nav class="side-nav" aria-label="Menu do painel">
+      <button type="button" data-section="overview" aria-current="page"><span aria-hidden="true">🏠</span>Visão geral</button>
+      <button type="button" data-section="products"><span aria-hidden="true">📦</span>Produtos</button>
+      <button type="button" data-section="plans"><span aria-hidden="true">👑</span>Planos</button>
+    </nav>
+
+    <div class="panel-body">
+      <div class="panel-section" data-panel="overview">
+        <h2 id="hello"></h2>
+        <div class="stat-grid">
+          <article class="stat-card plan-card">
+            <span class="stat-icon" aria-hidden="true">👑</span>
+            <p id="planInfo"></p>
+            <button type="button" class="link-btn" data-goto="plans">Ver planos →</button>
+          </article>
+          <article class="stat-card">
+            <span class="stat-icon" aria-hidden="true">📦</span>
+            <p><strong id="statProducts">0</strong> produto(s) cadastrado(s)</p>
+            <button type="button" class="link-btn" data-goto="products">Gerenciar produtos →</button>
+          </article>
+          <article class="stat-card">
+            <span class="stat-icon" aria-hidden="true">💸</span>
+            <p><strong>0% de comissão</strong> nas suas vendas</p>
+            <span class="stat-note">Você fica com tudo que vender</span>
+          </article>
+        </div>
+        <div class="quick-actions">
+          <button type="button" class="btn-primary" data-goto="products">＋ Cadastrar produto</button>
+          <button type="button" class="btn-ghost" data-goto="plans">Fazer upgrade do plano</button>
+        </div>
+      </div>
+
+      <div class="panel-section" data-panel="products" hidden>
+        <h2>Produtos</h2>
+        <form id="productForm" class="product-form">
+          <label>Nome do produto
+            <input name="name" placeholder="Ex.: Robux 800 — entrega automática" required>
+          </label>
+          <label>Preço (R$)
+            <input name="price" inputmode="decimal" placeholder="Ex.: 19,90" required>
+          </label>
+          <button class="btn-primary">Cadastrar produto</button>
+        </form>
+        <ul id="products" class="product-grid"></ul>
+      </div>
+
+      <div class="panel-section" data-panel="plans" hidden>
+        <h2>Planos</h2>
+        <p class="section-sub">Sem comissão sobre vendas. Cancele quando quiser.</p>
+        <div class="plan-grid">
+          <article class="price-card" data-plan-card="gratis">
+            <h3>Grátis</h3>
+            <p class="price">R$ 0<small>/mês</small></p>
+            <ul>
+              <li>Até 5 produtos</li>
+              <li>Loja básica</li>
+              <li>Entrega manual</li>
+            </ul>
+            <p class="current-tag" hidden>Seu plano atual</p>
+          </article>
+          <article class="price-card featured" data-plan-card="pro">
+            <p class="featured-tag">Mais popular</p>
+            <h3>Pro</h3>
+            <p class="price">R$ 29,90<small>/mês</small></p>
+            <ul>
+              <li>Produtos ilimitados</li>
+              <li>Entrega automática de códigos</li>
+              <li>Cupons e tema personalizado</li>
+              <li>Relatórios de vendas</li>
+            </ul>
+            <button type="button" class="btn-primary" data-plan="pro">Assinar Pro — R$ 29,90/mês</button>
+            <p class="current-tag" hidden>Seu plano atual</p>
+          </article>
+          <article class="price-card" data-plan-card="loja">
+            <h3>Loja</h3>
+            <p class="price">R$ 59,90<small>/mês</small></p>
+            <ul>
+              <li>Tudo do Pro</li>
+              <li>Equipe e permissões</li>
+              <li>Recuperação de carrinho</li>
+              <li>Suporte prioritário</li>
+            </ul>
+            <button type="button" class="btn-ghost" data-plan="loja">Assinar Loja — R$ 59,90/mês</button>
+            <p class="current-tag" hidden>Seu plano atual</p>
+          </article>
+        </div>
+        <div class="account-area">
+          <h3>Sua conta</h3>
+          <div class="row">
+            <button type="button" id="cancelPlan" class="btn-ghost">Cancelar assinatura</button>
+            <button type="button" id="logout" class="btn-ghost danger">Sair</button>
+          </div>
+        </div>
+      </div>
     </div>
-    <h3>Produtos</h3>
-    <form id="productForm">
-      <input name="name" placeholder="Nome do produto" required>
-      <input name="price" placeholder="Preço em reais (ex.: 19,90)" required>
-      <button>Cadastrar produto</button>
-    </form>
-    <ul id="products"></ul>
   </section>
-  <p id="msg" role="status"></p>
+
+  <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
 <script src="app.js"></script>
 </body>
