@@ -13,7 +13,7 @@
  *   eventos manuais do funil), todos os inputs mascarados na gravação de
  *   sessão, elementos .ph-mask/[data-ph-mask] mascarados, elementos
  *   .ph-no-capture/[data-ph-no-capture] fora da gravação, Do Not Track
- *   respeitado e um before_send que remove token de pedido/reset, e-mails
+ *   respeitado e um before_send que remove token de pedido/chat/reset, e-mails
  *   e qualquer propriedade sensível antes de enviar.
  */
 (function () {
@@ -32,7 +32,7 @@
   function sanitizeString(value) {
     return String(value)
       // Token de acompanhamento do pedido nunca sai do navegador.
-      .replace(/\/pedido\/[A-Za-z0-9_-]+/g, '/pedido/[redacted]')
+      .replace(/\/(pedido|chat)\/[A-Za-z0-9_-]+/g, '/$1/[redacted]')
       // Query/hash podem carregar token de reset e outros dados: fora.
       .replace(/([?&](?:reset|token|access_token|password|email|pix|code)=)[^&#\s]*/gi, '$1[redacted]')
       .replace(EMAIL_RE, '[email redacted]')
@@ -44,7 +44,7 @@
     try {
       var url = new URL(text, window.location.origin);
       // Mantém só origem + caminho (já sem token de pedido). Sem query/hash.
-      return url.origin + url.pathname.replace(/\/pedido\/[^/]+/g, '/pedido/[redacted]');
+      return url.origin + url.pathname.replace(/\/(pedido|chat)\/[^/]+/g, '/$1/[redacted]');
     } catch (e) {
       return text.split(/[?#]/)[0];
     }

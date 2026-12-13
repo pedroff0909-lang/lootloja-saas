@@ -101,3 +101,42 @@ async function loadOrder(silent = false) {
 }
 $('#refreshOrder').addEventListener('click', () => loadOrder());
 loadOrder(true);
+
+/* Chat com a loja sobre este pedido: usa o token do pedido, sem cadastro.
+   Atualiza junto com o polling do status. */
+let orderChatStarted = false;
+function renderOrderChat(conversation) {
+  const box = $('#orderChatMessages');
+  if (!conversation) { box.hidden = true; return; }
+  box.hidden = false;
+  window.LootLojaChat.renderMessages(box, conversation.messages, 'buyer');
+  $('#orderChatForm').hidden = conversation.status === 'blocked';
+}
+async function loadOrderChat() {
+  try {
+    const d = await api(`/api/public/orders/${encodeURIComponent(token)}/chat`);
+    renderOrderChat(d.conversation);
+  } catch { /* chat é opcional; o pedido segue normal */ }
+}
+$('#orderChatForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const data = Object.fromEntries(new FormData(form).entries());
+  const submit = $('#orderChatSubmit');
+  submit.disabled = true;
+  try {
+    const d = await api(`/api/public/orders/${encodeURIComponent(token)}/chat`, {
+      method: 'POST', body: JSON.stringify(data),
+    });
+    if (!orderChatStarted) {
+      orderChatStarted = true;
+      const analytics = window.LootLojaAnalytics || { capture() {} };
+      analytics.capture('chat_started', { source: 'order' });
+    }
+    form.reset();
+    renderOrderChat(d.conversation);
+    msg('Mensagem enviada para a loja 💬');
+  } catch (err) { msg(err.message, 'error'); } finally { submit.disabled = false; }
+});
+loadOrderChat();
+setInterval(loadOrderChat, 15000);

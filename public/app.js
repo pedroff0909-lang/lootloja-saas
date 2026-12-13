@@ -52,9 +52,11 @@ function showSection(name) {
   });
   $$('[data-panel]').forEach((sec) => { sec.hidden = sec.dataset.panel !== name; });
   if (name === 'orders') loadOrders();
+  if (name === 'messages') loadConversations();
+  if (name === 'suppliers') loadSuppliers();
   if (name === 'wallet') loadWallet();
   if (name === 'settings') { loadSettings(); loadVerification(); loadSupport(); }
-  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); loadAdminVerifications(); }
+  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); loadAdminVerifications(); loadAdminChatReports(); }
 }
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
@@ -813,6 +815,189 @@ async function loadAdminVerifications() {
   } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
 }
 
+
+/* ----- Mensagens: chat com compradores ----- */
+let currentConversationId = null;
+let currentConversationStatus = 'open';
+function renderUnreadBadge(count) {
+  const badge = $('#unreadBadge');
+  const total = Number(count) || 0;
+  badge.hidden = total <= 0;
+  badge.textContent = total > 99 ? '99+' : String(total);
+}
+async function loadConversations() {
+  const el = $('#conversationsList');
+  try {
+    const d = await api('/api/messages');
+    renderUnreadBadge(d.unreadTotal);
+    el.innerHTML = d.conversations.length ? d.conversations.map((c) => `
+      <button type="button" class="conversation-item${c.id === currentConversationId ? ' active' : ''}"
+        data-conversation="${escapeHtml(c.id)}">
+        <span class="conversation-item-head">
+          <strong class="ph-mask">${escapeHtml(c.buyerName)}</strong>
+          ${c.unread ? `<span class="unread-pill">${escapeHtml(c.unread)}</span>` : ''}
+        </span>
+        <span class="conversation-preview ph-mask">${c.lastSender === 'seller' ? 'Você: ' : ''}${escapeHtml(c.lastMessage || '')}</span>
+        <small>${c.orderId ? `Pedido nº ${escapeHtml(c.orderId)}${c.orderProductName ? ` · ${escapeHtml(c.orderProductName)}` : ''} · ` : ''}${escapeHtml(fmtDateTime(c.lastMessageAt || c.createdAt))}${c.status === 'blocked' ? ' · 🚫 bloqueada' : ''}</small>
+      </button>`).join('')
+      : `<div class="empty-state"><span class="empty-icon" aria-hidden="true">💬</span>
+           <strong>Nenhuma conversa ainda</strong>
+           Quando um comprador falar com a sua loja, a conversa aparece aqui.</div>`;
+    el.querySelectorAll('[data-conversation]').forEach((btn) =>
+      btn.addEventListener('click', () => openConversation(btn.dataset.conversation)));
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+function renderSellerConversation(c) {
+  currentConversationId = c.id;
+  currentConversationStatus = c.status;
+  $('#conversationBox').hidden = false;
+  $('#conversationTitle').textContent =
+    `${c.buyerName}${c.orderId ? ` · pedido nº ${c.orderId}` : ''}${c.status === 'blocked' ? ' · 🚫 bloqueada' : ''}`;
+  window.LootLojaChat.renderMessages($('#sellerChatMessages'), c.messages, 'seller');
+  $('#sellerChatForm').hidden = c.status === 'blocked';
+  $('#blockConversation').textContent = c.status === 'blocked' ? 'Desbloquear' : 'Bloquear';
+}
+async function openConversation(id) {
+  try {
+    const d = await api(`/api/messages/${id}`);
+    renderSellerConversation(d.conversation);
+    loadConversations();
+  } catch (err) { msg(err.message, 'error'); }
+}
+$('#refreshConversation').addEventListener('click', () => {
+  if (currentConversationId) openConversation(currentConversationId);
+  loadConversations();
+});
+$('#sellerChatForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!currentConversationId) return;
+  const form = e.target;
+  const message = form.elements.message.value.trim();
+  if (!message) return;
+  const submit = $('#sellerChatSubmit');
+  submit.disabled = true;
+  try {
+    const d = await api(`/api/messages/${currentConversationId}/messages`,
+      { method: 'POST', body: JSON.stringify({ message }) });
+    form.reset();
+    renderSellerConversation(d.conversation);
+    loadConversations();
+  } catch (err) { msg(err.message, 'error'); } finally { submit.disabled = false; }
+});
+$('#blockConversation').addEventListener('click', async () => {
+  if (!currentConversationId) return;
+  const action = currentConversationStatus === 'blocked' ? 'unblock' : 'block';
+  if (action === 'block' && !window.confirm(
+    'Bloquear esta conversa? O comprador não consegue mais enviar mensagens.')) return;
+  try {
+    const d = await api(`/api/messages/${currentConversationId}/${action}`,
+      { method: 'POST', body: '{}' });
+    msg(d.message);
+    openConversation(currentConversationId);
+  } catch (err) { msg(err.message, 'error'); }
+});
+
+/* ----- Fornecedores: exclusivo do plano Loja (servidor decide) ----- */
+const SUPPLIER_TYPE_LABELS = {
+  distribuidor: '🏭 Distribuidor/atacado', marketplace: '🛒 Marketplace',
+  loja: '🏪 Loja', comparador: '🔎 Comparador', oficial: '✅ Loja oficial',
+};
+async function loadSuppliers() {
+  const el = $('#suppliersBox');
+  el.innerHTML = '<p class="section-sub">Carregando fornecedores…</p>';
+  try {
+    const res = await fetch('/api/suppliers', { headers: { 'Content-Type': 'application/json' } });
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 403 && d.upgrade) {
+      el.innerHTML = `
+        <article class="price-card featured suppliers-upsell">
+          <p class="featured-tag">Exclusivo do plano Loja</p>
+          <h3>🏭 Lista de fornecedores de gift cards</h3>
+          <p class="section-sub">Descubra onde comprar gift cards mais barato para revender na sua loja:
+            distribuidores e lojas do <strong>Brasil, EUA, Europa e Ásia</strong>, organizados por região,
+            com os melhores destacados para você começar pelos mais baratos e confiáveis.</p>
+          <ul>
+            <li>Fornecedores brasileiros com Pix e suporte em português</li>
+            <li>Distribuidores/atacado internacionais para comprar em quantidade</li>
+            <li>Destaques ⭐ com o porquê de cada um</li>
+          </ul>
+          <p class="price">R$ 59,90<small>/mês no plano Loja</small></p>
+          <button type="button" class="btn-primary" data-goto="plans">Fazer upgrade para o Loja</button>
+        </article>`;
+      el.querySelector('[data-goto]').addEventListener('click', () => showSection('plans'));
+      return;
+    }
+    if (!res.ok) throw new Error(d.error || 'Erro inesperado');
+    const data = d.suppliers;
+    el.innerHTML = `
+      <p class="section-sub">${escapeHtml(data.total)} fornecedores · ${escapeHtml(data.highlights)} destaques ⭐.
+        ${escapeHtml(data.sourceNote)}</p>
+      <p class="chat-safety">⚠️ ${escapeHtml(data.notice)}</p>
+      <label class="suppliers-search">Buscar fornecedor
+        <input id="supplierSearch" type="search" placeholder="Ex.: xbox, atacado, nuuvem…" autocomplete="off">
+      </label>
+      <label class="check-field">
+        <input type="checkbox" id="supplierHighlightsOnly">
+        <span>⭐ Mostrar só os destaques (melhores/mais baratos)</span>
+      </label>
+      <div id="suppliersList"></div>`;
+    const render = () => {
+      const query = $('#supplierSearch').value.trim().toLowerCase();
+      const onlyHighlights = $('#supplierHighlightsOnly').checked;
+      $('#suppliersList').innerHTML = data.categories.map((category) => {
+        const visible = category.suppliers.filter((supplier) =>
+          (!onlyHighlights || supplier.highlight)
+          && (!query || `${supplier.name} ${supplier.note} ${SUPPLIER_TYPE_LABELS[supplier.type] || ''}`
+            .toLowerCase().includes(query)));
+        if (!visible.length) return '';
+        return `
+          <h3 class="subsection-title">${escapeHtml(category.name)} (${visible.length})</h3>
+          <p class="section-sub">${escapeHtml(category.description)}</p>
+          <div class="suppliers-grid">${visible.map((supplier) => `
+            <article class="request-card supplier-card${supplier.highlight ? ' is-highlight' : ''}">
+              <strong>${supplier.highlight ? '⭐ ' : ''}${escapeHtml(supplier.name)}</strong>
+              <span class="chip">${escapeHtml(SUPPLIER_TYPE_LABELS[supplier.type] || supplier.type)}</span>
+              ${supplier.note ? `<small>${escapeHtml(supplier.note)}</small>` : ''}
+              <a class="btn-ghost btn-link" href="${escapeHtml(supplier.url)}"
+                target="_blank" rel="noopener noreferrer nofollow">Abrir site ↗</a>
+            </article>`).join('')}</div>`;
+      }).join('') || '<p class="section-sub">Nenhum fornecedor encontrado com esse filtro.</p>';
+    };
+    $('#supplierSearch').addEventListener('input', render);
+    $('#supplierHighlightsOnly').addEventListener('change', render);
+    render();
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
+/* ----- Admin: denúncias de chat ----- */
+async function loadAdminChatReports() {
+  const el = $('#adminChatReports');
+  if (!el) return;
+  try {
+    const { reports } = await api('/api/admin/chat-reports');
+    el.innerHTML = reports.length ? reports.map((r) => `
+      <article class="request-card">
+        <strong>${r.status === 'pending' ? '🚩 Pendente' : '✅ Resolvida'} — ${escapeHtml(r.storeName)}</strong>
+        <span class="ph-mask">Loja ${escapeHtml(r.storeCode || '')} · /loja/${escapeHtml(r.storeSlug)} · comprador ${escapeHtml(r.buyerName)} · conversa nº ${escapeHtml(r.conversationId)} (${escapeHtml(r.messageCount)} mensagens${r.conversationStatus === 'blocked' ? ', bloqueada' : ''})</span>
+        ${r.reason ? `<small class="ph-mask">Motivo: ${escapeHtml(r.reason)}</small>` : ''}
+        <small>Denunciada em ${escapeHtml(fmtDateTime(r.createdAt))}${r.resolvedAt ? ` · resolvida em ${escapeHtml(fmtDateTime(r.resolvedAt))}` : ''}</small>
+        ${r.status === 'pending' ? `
+        <div class="row">
+          <button type="button" class="btn-primary" data-report-resolve="${escapeHtml(r.id)}">Marcar como resolvida</button>
+        </div>` : ''}
+      </article>`).join('')
+      : '<p class="section-sub">Nenhuma denúncia de conversa. 🎉</p>';
+    el.querySelectorAll('[data-report-resolve]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        try {
+          const d = await api(`/api/admin/chat-reports/${btn.dataset.reportResolve}/resolve`,
+            { method: 'POST', body: '{}' });
+          msg(d.message); loadAdminChatReports();
+        } catch (err) { msg(err.message, 'error'); }
+      }));
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
 let landingViewedSent = false;
 let signupStartedSent = false;
 let pendingLoginEvent = false;
@@ -838,6 +1023,7 @@ async function refresh() {
     $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Modo teste'
       : me.paymentMode === 'pix-manual' ? '💚 Pix manual' : `Pagamento: Asaas ${me.paymentMode}`;
     $('#adminNav').hidden = !me.isAdmin;
+    renderUnreadBadge(me.unreadMessages);
     if (me.isAdmin) loadAdminRequests();
     loadMyRequests();
     loadSettings();

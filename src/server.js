@@ -17,6 +17,7 @@ const { queueEmail } = require('./email');
 const asaas = require('./asaas');
 const pix = require('./pix');
 const { posthogConfig } = require('./analytics');
+const { suppliersPayload } = require('./suppliers');
 const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -576,6 +577,91 @@ function likePattern(term) {
   return `%${String(term).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
+// ---------- Chat vendedor <-> comprador ----------
+// Comprador sem cadastro: identidade é o nome informado + token seguro da
+// conversa (só o hash fica no banco). Quem comprou também conversa pela
+// página do pedido, com o token do pedido. Vendedor só vê a própria loja.
+const CHAT_MAX_BODY = 1000;
+function validateChatBody(value) {
+  const body = String(value || '').trim();
+  if (!body) return { error: 'Escreva uma mensagem.' };
+  if (body.length > CHAT_MAX_BODY) {
+    return { error: `Mensagem muito longa (máx. ${CHAT_MAX_BODY} caracteres).` };
+  }
+  return { body };
+}
+async function chatMessages(conversationId, runner = db) {
+  const rows = await runner.all(
+    'SELECT id, sender, body, created_at FROM chat_messages WHERE conversation_id=? ORDER BY id ASC LIMIT 500',
+    conversationId);
+  return rows.map((m) => ({ id: m.id, sender: m.sender, body: m.body, createdAt: m.created_at }));
+}
+async function chatUnread(conversation, viewer) {
+  // Não lidas = mensagens do OUTRO lado depois do marcador de leitura.
+  const other = viewer === 'buyer' ? 'seller' : 'buyer';
+  const marker = viewer === 'buyer'
+    ? Number(conversation.buyer_last_read_message_id) || 0
+    : Number(conversation.seller_last_read_message_id) || 0;
+  const row = await db.get(
+    'SELECT COUNT(*) AS c FROM chat_messages WHERE conversation_id=? AND sender=? AND id>?',
+    conversation.id, other, marker);
+  return Number(row.c) || 0;
+}
+async function publicConversation(conversation, viewer) {
+  const store = await db.get('SELECT name, slug, verification_status FROM stores WHERE id=?',
+    conversation.store_id);
+  return {
+    id: conversation.id,
+    store: { name: store.name, slug: store.slug, verified: store.verification_status === 'verified' },
+    buyerName: conversation.buyer_name,
+    status: conversation.status,
+    orderId: conversation.order_id || null,
+    unread: await chatUnread(conversation, viewer),
+    messages: await chatMessages(conversation.id),
+    createdAt: conversation.created_at,
+    lastMessageAt: conversation.last_message_at,
+    safety: 'Nunca pague fora do Pix oficial da loja e nunca passe senha ou código '
+      + 'para ninguém no chat. A loja nunca pede seu código de volta.',
+  };
+}
+async function markChatRead(conversation, viewer) {
+  const column = viewer === 'buyer' ? 'buyer_last_read_message_id' : 'seller_last_read_message_id';
+  const last = await db.get(
+    'SELECT COALESCE(MAX(id),0) AS max_id FROM chat_messages WHERE conversation_id=?',
+    conversation.id);
+  await db.run(`UPDATE chat_conversations SET ${column}=? WHERE id=?`,
+    Number(last.max_id) || 0, conversation.id);
+  conversation[column] = Number(last.max_id) || 0;
+}
+async function appendChatMessage(conversation, sender, body) {
+  return db.transaction(async (tx) => {
+    const info = await tx.run(
+      'INSERT INTO chat_messages(conversation_id,sender,body,created_at) VALUES (?,?,?,?) RETURNING id',
+      conversation.id, sender, body, nowIso());
+    const messageId = Number(info.lastInsertRowid);
+    // Quem enviou já leu até a própria mensagem.
+    const readColumn = sender === 'buyer'
+      ? 'buyer_last_read_message_id' : 'seller_last_read_message_id';
+    await tx.run(`UPDATE chat_conversations
+      SET last_message_id=?, last_message_at=?, updated_at=?, ${readColumn}=? WHERE id=?`,
+      messageId, nowIso(), nowIso(), messageId, conversation.id);
+    return messageId;
+  });
+}
+async function createConversation(storeId, buyerName, firstBody, orderId = null) {
+  const token = randomToken();
+  const conversationId = await db.transaction(async (tx) => {
+    const info = await tx.run(`INSERT INTO chat_conversations
+      (store_id,order_id,buyer_name,access_token_hash,created_at,updated_at)
+      VALUES (?,?,?,?,?,?) RETURNING id`,
+      storeId, orderId, buyerName, tokenHash(token), nowIso(), nowIso());
+    return Number(info.lastInsertRowid);
+  });
+  const conversation = await db.get('SELECT * FROM chat_conversations WHERE id=?', conversationId);
+  if (firstBody) await appendChatMessage(conversation, 'buyer', firstBody);
+  return { conversation: await db.get('SELECT * FROM chat_conversations WHERE id=?', conversationId), token };
+}
+
 async function handleApi(req, res, url) {
   const method = req.method;
   const p = url.pathname;
@@ -852,6 +938,117 @@ async function handleApi(req, res, url) {
   }
 
 
+
+  // ---------- Chat do comprador (sem cadastro) ----------
+  // Abrir conversa a partir da loja pública: nome + primeira mensagem.
+  // Devolve o token da conversa (link /chat/<token> para voltar depois).
+  const publicChatOpenMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)\/chat$/);
+  if (publicChatOpenMatch && method === 'POST') {
+    const store = await db.get('SELECT id, name, slug FROM stores WHERE slug=?', publicChatOpenMatch[1]);
+    if (!store) return fail(res, 404, 'Loja não encontrada.');
+    const b = await readBody(req);
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível abrir a conversa. Tente novamente.');
+    const buyerName = String(b.name || '').trim().slice(0, 80);
+    if (buyerName.length < 2) return fail(res, 400, 'Informe seu nome para conversar com a loja.');
+    const validated = validateChatBody(b.message);
+    if (validated.error) return fail(res, 400, validated.error);
+    if (await dbRateLimited(`chat-open:${clientIp(req)}:${store.slug}`, 10, 60)) {
+      return fail(res, 429, 'Muitas conversas abertas em pouco tempo. Aguarde alguns minutos.');
+    }
+    const { conversation, token } = await createConversation(store.id, buyerName, validated.body);
+    await audit(store.id, null, 'chat_started', { conversationId: conversation.id });
+    return sendJson(res, 201, { ok: true,
+      message: 'Conversa aberta! Guarde o link para voltar e ver a resposta da loja.',
+      conversation: await publicConversation(conversation, 'buyer'),
+      accessToken: token, chatUrl: `${APP_URL}/chat/${token}` });
+  }
+  // Conversa pelo token do comprador (link guardado).
+  const publicChatMatch = p.match(/^\/api\/public\/chat\/([A-Za-z0-9_-]+)$/);
+  if (publicChatMatch && method === 'GET') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE access_token_hash=?', tokenHash(publicChatMatch[1]));
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada. Confira o link.');
+    const view = await publicConversation(conversation, 'buyer');
+    await markChatRead(conversation, 'buyer');
+    return sendJson(res, 200, { ok: true, conversation: view });
+  }
+  const publicChatSendMatch = p.match(/^\/api\/public\/chat\/([A-Za-z0-9_-]+)\/messages$/);
+  if (publicChatSendMatch && method === 'POST') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE access_token_hash=?', tokenHash(publicChatSendMatch[1]));
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada. Confira o link.');
+    if (conversation.status === 'blocked') {
+      return fail(res, 403, 'Esta conversa foi encerrada pela loja.');
+    }
+    const b = await readBody(req);
+    const validated = validateChatBody(b.message);
+    if (validated.error) return fail(res, 400, validated.error);
+    if (await dbRateLimited(`chat-buyer:${conversation.id}`, 20, 10)
+      || await dbRateLimited(`chat-buyer-ip:${clientIp(req)}`, 60, 10)) {
+      return fail(res, 429, 'Muitas mensagens em pouco tempo. Aguarde alguns minutos.');
+    }
+    await appendChatMessage(conversation, 'buyer', validated.body);
+    const fresh = await db.get('SELECT * FROM chat_conversations WHERE id=?', conversation.id);
+    return sendJson(res, 201, { ok: true, conversation: await publicConversation(fresh, 'buyer') });
+  }
+  const publicChatReportMatch = p.match(/^\/api\/public\/chat\/([A-Za-z0-9_-]+)\/report$/);
+  if (publicChatReportMatch && method === 'POST') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE access_token_hash=?', tokenHash(publicChatReportMatch[1]));
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada. Confira o link.');
+    const b = await readBody(req);
+    if (await dbRateLimited(`chat-report:${conversation.id}`, 3, 60)) {
+      return fail(res, 429, 'Você já denunciou esta conversa. A equipe vai analisar.');
+    }
+    const reason = String(b.reason || '').trim().slice(0, 500);
+    await db.run(`INSERT INTO chat_reports(conversation_id,store_id,reason,created_at)
+      VALUES (?,?,?,?)`, conversation.id, conversation.store_id, reason, nowIso());
+    await audit(conversation.store_id, null, 'chat_reported', { conversationId: conversation.id });
+    return sendJson(res, 201, { ok: true,
+      message: 'Denúncia registrada. A equipe do LootLoja vai analisar a conversa.' });
+  }
+  // Conversa a partir da página do pedido (token do pedido). Uma conversa
+  // por pedido; abrir de novo devolve a mesma, sem duplicar.
+  const orderChatMatch = p.match(/^\/api\/public\/orders\/([A-Za-z0-9_-]+)\/chat$/);
+  if (orderChatMatch && (method === 'GET' || method === 'POST')) {
+    const order = await db.get('SELECT * FROM orders WHERE access_token_hash=?', tokenHash(orderChatMatch[1]));
+    if (!order) return fail(res, 404, 'Pedido não encontrado. Confira o link.');
+    let conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE order_id=?', order.id);
+    if (method === 'GET') {
+      if (!conversation) return sendJson(res, 200, { ok: true, conversation: null });
+      const view = await publicConversation(conversation, 'buyer');
+      await markChatRead(conversation, 'buyer');
+      return sendJson(res, 200, { ok: true, conversation: view });
+    }
+    const b = await readBody(req);
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível abrir a conversa. Tente novamente.');
+    const validated = validateChatBody(b.message);
+    if (validated.error) return fail(res, 400, validated.error);
+    if (!conversation) {
+      if (await dbRateLimited(`chat-open-order:${clientIp(req)}`, 10, 60)) {
+        return fail(res, 429, 'Muitas conversas abertas em pouco tempo. Aguarde alguns minutos.');
+      }
+      const customer = order.customer_id
+        ? await db.get('SELECT name FROM customers WHERE id=?', order.customer_id) : null;
+      const created = await createConversation(
+        order.store_id, (customer && customer.name) || 'Comprador', null, order.id);
+      conversation = created.conversation;
+      await audit(order.store_id, null, 'chat_started',
+        { conversationId: conversation.id, orderId: order.id });
+    }
+    if (conversation.status === 'blocked') {
+      return fail(res, 403, 'Esta conversa foi encerrada pela loja.');
+    }
+    if (await dbRateLimited(`chat-buyer:${conversation.id}`, 20, 10)
+      || await dbRateLimited(`chat-buyer-ip:${clientIp(req)}`, 60, 10)) {
+      return fail(res, 429, 'Muitas mensagens em pouco tempo. Aguarde alguns minutos.');
+    }
+    await appendChatMessage(conversation, 'buyer', validated.body);
+    const fresh = await db.get('SELECT * FROM chat_conversations WHERE id=?', conversation.id);
+    return sendJson(res, 201, { ok: true, conversation: await publicConversation(fresh, 'buyer') });
+  }
+
   // ---------- Webhook Asaas (sem login; protegido por token quando configurado) ----------
   if (p === '/webhooks/asaas' && method === 'POST') {
     const expected = process.env.ASAAS_WEBHOOK_TOKEN || '';
@@ -924,6 +1121,11 @@ async function handleApi(req, res, url) {
         verified: user.store_verification_status === 'verified' },
       subscription: publicSubscription(sub),
       featuredLimit: featuredLimit(sub.effective_plan_code),
+      suppliersAccess: sub.effective_plan_code === 'loja',
+      unreadMessages: Number((await db.get(`SELECT COUNT(*) AS c FROM chat_messages m
+        JOIN chat_conversations c ON c.id=m.conversation_id
+        WHERE c.store_id=? AND m.sender='buyer' AND m.id > c.seller_last_read_message_id`,
+        user.store_id)).c) || 0,
       paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/store' && method === 'PATCH') {
@@ -1148,6 +1350,118 @@ async function handleApi(req, res, url) {
           a: 'Em Conta > Verificação, solicite a análise. Se aprovada, o selo ✓ aparece na sua loja pública.' },
       ],
     } });
+  }
+
+
+  // ---------- Fornecedores (exclusivo do plano Loja ativo) ----------
+  // A lista vive só no servidor (src/suppliers.js). Grátis, Pro e Loja
+  // vencido recebem 403 com convite de upgrade — sem nenhum fornecedor.
+  if (p === '/api/suppliers' && method === 'GET') {
+    const sub = await getSubscription(user.store_id);
+    if (sub.effective_plan_code !== 'loja') {
+      return sendJson(res, 403, { ok: false, upgrade: true, requiredPlan: 'loja',
+        currentPlan: sub.effective_plan_code,
+        error: 'A lista de fornecedores é exclusiva do plano Loja (R$ 59,90/mês). '
+          + 'Faça upgrade para desbloquear os fornecedores de gift cards do Brasil, EUA, Europa e Ásia.' });
+    }
+    return sendJson(res, 200, { ok: true, suppliers: suppliersPayload() });
+  }
+
+  // ---------- Mensagens do vendedor (chat com compradores) ----------
+  if (p === '/api/messages' && method === 'GET') {
+    const rows = await db.all(`SELECT c.*, pr.name AS order_product_name,
+        (SELECT body FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_body,
+        (SELECT sender FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1) AS last_sender,
+        (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id=c.id
+          AND m.sender='buyer' AND m.id > c.seller_last_read_message_id) AS unread
+      FROM chat_conversations c
+      LEFT JOIN orders o ON o.id=c.order_id
+      LEFT JOIN products pr ON pr.id=o.product_id
+      WHERE c.store_id=?
+      ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC LIMIT 100`, user.store_id);
+    const conversations = rows.map((c) => ({
+      id: c.id, buyerName: c.buyer_name, status: c.status, orderId: c.order_id || null,
+      orderProductName: c.order_product_name || null,
+      lastMessage: c.last_body || '', lastSender: c.last_sender || null,
+      lastMessageAt: c.last_message_at, createdAt: c.created_at,
+      unread: Number(c.unread) || 0,
+    }));
+    return sendJson(res, 200, { ok: true, conversations,
+      unreadTotal: conversations.reduce((acc, c) => acc + c.unread, 0) });
+  }
+  const sellerChatMatch = p.match(/^\/api\/messages\/(\d+)$/);
+  if (sellerChatMatch && method === 'GET') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE id=? AND store_id=?',
+      Number(sellerChatMatch[1]), user.store_id);
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada na sua loja.');
+    const view = await publicConversation(conversation, 'seller');
+    await markChatRead(conversation, 'seller');
+    return sendJson(res, 200, { ok: true, conversation: view });
+  }
+  const sellerChatSendMatch = p.match(/^\/api\/messages\/(\d+)\/messages$/);
+  if (sellerChatSendMatch && method === 'POST') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE id=? AND store_id=?',
+      Number(sellerChatSendMatch[1]), user.store_id);
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada na sua loja.');
+    if (conversation.status === 'blocked') {
+      return fail(res, 403, 'Conversa bloqueada. Desbloqueie para responder.');
+    }
+    const b = await readBody(req);
+    const validated = validateChatBody(b.message);
+    if (validated.error) return fail(res, 400, validated.error);
+    if (await dbRateLimited(`chat-seller:${user.store_id}`, 120, 10)) {
+      return fail(res, 429, 'Muitas mensagens em pouco tempo. Aguarde alguns minutos.');
+    }
+    await appendChatMessage(conversation, 'seller', validated.body);
+    const fresh = await db.get('SELECT * FROM chat_conversations WHERE id=?', conversation.id);
+    return sendJson(res, 201, { ok: true, conversation: await publicConversation(fresh, 'seller') });
+  }
+  const sellerChatBlockMatch = p.match(/^\/api\/messages\/(\d+)\/(block|unblock)$/);
+  if (sellerChatBlockMatch && method === 'POST') {
+    const conversation = await db.get(
+      'SELECT * FROM chat_conversations WHERE id=? AND store_id=?',
+      Number(sellerChatBlockMatch[1]), user.store_id);
+    if (!conversation) return fail(res, 404, 'Conversa não encontrada na sua loja.');
+    const block = sellerChatBlockMatch[2] === 'block';
+    await db.run('UPDATE chat_conversations SET status=?, updated_at=? WHERE id=? AND store_id=?',
+      block ? 'blocked' : 'open', nowIso(), conversation.id, user.store_id);
+    await audit(user.store_id, user.id, block ? 'chat_blocked' : 'chat_unblocked',
+      { conversationId: conversation.id });
+    return sendJson(res, 200, { ok: true,
+      message: block ? 'Conversa bloqueada. O comprador não consegue mais enviar mensagens.'
+        : 'Conversa desbloqueada.' });
+  }
+  // Denúncias de chat para o admin da plataforma.
+  if (p === '/api/admin/chat-reports' && method === 'GET') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ver as denúncias.');
+    const rows = await db.all(`SELECT r.id, r.reason, r.status, r.created_at, r.resolved_at,
+        r.resolved_by_email, r.conversation_id, s.name AS store_name, s.slug AS store_slug,
+        s.code AS store_code, c.buyer_name, c.status AS conversation_status,
+        (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id=c.id) AS message_count
+      FROM chat_reports r
+      JOIN stores s ON s.id=r.store_id
+      JOIN chat_conversations c ON c.id=r.conversation_id
+      ORDER BY CASE WHEN r.status='pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 100`);
+    return sendJson(res, 200, { ok: true, reports: rows.map((r) => ({
+      id: r.id, reason: r.reason, status: r.status, createdAt: r.created_at,
+      resolvedAt: r.resolved_at, resolvedBy: r.resolved_by_email,
+      conversationId: r.conversation_id, storeName: r.store_name, storeSlug: r.store_slug,
+      storeCode: r.store_code, buyerName: r.buyer_name,
+      conversationStatus: r.conversation_status,
+      messageCount: Number(r.message_count) || 0 })) });
+  }
+  const chatReportResolve = p.match(/^\/api\/admin\/chat-reports\/(\d+)\/resolve$/);
+  if (chatReportResolve && method === 'POST') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem resolver denúncias.');
+    const upd = await db.run(`UPDATE chat_reports
+      SET status='resolved', resolved_at=?, resolved_by_email=?
+      WHERE id=? AND status='pending'`,
+      nowIso(), user.email, Number(chatReportResolve[1]));
+    if (Number(upd.changes) === 0) return fail(res, 409, 'Denúncia não encontrada ou já resolvida.');
+    await audit(null, user.id, 'chat_report_resolved', { reportId: Number(chatReportResolve[1]) });
+    return sendJson(res, 200, { ok: true, message: 'Denúncia marcada como resolvida.' });
   }
 
   // Produtos — SEMPRE filtrados por store_id do usuário logado (isolamento).
@@ -1756,15 +2070,19 @@ async function handler(req, res) {
     // responde 404 de verdade, com página amigável.
     const storePageMatch = url.pathname.match(/^\/loja\/([a-z0-9-]+)\/?$/);
     const orderPageMatch = url.pathname.match(/^\/pedido\/([A-Za-z0-9_-]+)\/?$/);
-    if (storePageMatch || orderPageMatch) {
+    const chatPageMatch = url.pathname.match(/^\/chat\/([A-Za-z0-9_-]+)\/?$/);
+    if (storePageMatch || orderPageMatch || chatPageMatch) {
       let found = false;
       if (storePageMatch) {
         found = Boolean(await db.get('SELECT id FROM stores WHERE slug=?', storePageMatch[1]));
-      } else {
+      } else if (orderPageMatch) {
         found = Boolean(await db.get('SELECT id FROM orders WHERE access_token_hash=?',
           tokenHash(orderPageMatch[1])));
+      } else {
+        found = Boolean(await db.get('SELECT id FROM chat_conversations WHERE access_token_hash=?',
+          tokenHash(chatPageMatch[1])));
       }
-      const page = storePageMatch ? 'store.html' : 'order.html';
+      const page = storePageMatch ? 'store.html' : orderPageMatch ? 'order.html' : 'chat.html';
       const full = path.join(__dirname, '..', 'public', found ? page : 'not-found.html');
       res.writeHead(found ? 200 : 404, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
       return res.end(fs.readFileSync(full));
@@ -1772,14 +2090,14 @@ async function handler(req, res) {
     // Estáticos: na Vercel quem serve é a CDN (public/); este caminho é o
     // do servidor local/Render.
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end('Não encontrado'); }
+    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js', 'chat.js', 'chat-ui.js'].includes(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end('Não encontrado'); }
     const full = path.join(__dirname, '..', 'public', file);
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)], ...SECURITY_HEADERS });
     return res.end(fs.readFileSync(full));
   } catch (err) {
     // Nunca logar token de pedido/reset que possa estar no caminho.
     log('error', 'request_failed', {
-      path: url.pathname.replace(/^\/pedido\/[^/]+/, '/pedido/[token]'),
+      path: url.pathname.replace(/^\/(pedido|chat)\/[^/]+/, '/$1/[token]'),
       error: String(err.message || err).slice(0, 300),
     });
     if (!res.headersSent) return fail(res, 500, 'Erro interno. Tente novamente.');

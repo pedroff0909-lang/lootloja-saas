@@ -50,7 +50,7 @@ function normalizeStoreCode(value) {
 const PLANS = [
   ['gratis', 'Grátis', 0, 5, 'Até 5 produtos para começar'],
   ['pro', 'Pro', 2990, 100, 'Até 100 produtos, entrega automática e relatórios'],
-  ['loja', 'Loja', 5990, null, 'Produtos ilimitados e recursos avançados'],
+  ['loja', 'Loja', 5990, null, 'Produtos ilimitados, lista de fornecedores e recursos avançados'],
 ];
 
 // ---------------------------------------------------------------- SQLite ----
@@ -263,6 +263,41 @@ const SQLITE_SCHEMA = `
     ON store_verifications(status, id);
   CREATE INDEX IF NOT EXISTS idx_store_verifications_store
     ON store_verifications(store_id, id DESC);
+  CREATE TABLE IF NOT EXISTS chat_conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    buyer_name TEXT NOT NULL,
+    access_token_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','blocked')),
+    buyer_last_read_message_id INTEGER NOT NULL DEFAULT 0,
+    seller_last_read_message_id INTEGER NOT NULL DEFAULT 0,
+    last_message_id INTEGER,
+    last_message_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_conv_store ON chat_conversations(store_id, last_message_at DESC, id DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_conv_order ON chat_conversations(order_id) WHERE order_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL CHECK (sender IN ('buyer','seller')),
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, id);
+  CREATE TABLE IF NOT EXISTS chat_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','resolved')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at TEXT,
+    resolved_by_email TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_reports_status ON chat_reports(status, id DESC);
 `;
 
 function createSqliteDb(dbPath = DB_PATH) {
@@ -598,6 +633,41 @@ const PG_SCHEMA = `
     ON store_verifications(status, id);
   CREATE INDEX IF NOT EXISTS idx_store_verifications_store
     ON store_verifications(store_id, id DESC);
+  CREATE TABLE IF NOT EXISTS chat_conversations (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    order_id bigint REFERENCES orders(id) ON DELETE SET NULL,
+    buyer_name text NOT NULL,
+    access_token_hash text NOT NULL UNIQUE,
+    status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','blocked')),
+    buyer_last_read_message_id bigint NOT NULL DEFAULT 0,
+    seller_last_read_message_id bigint NOT NULL DEFAULT 0,
+    last_message_id bigint,
+    last_message_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_conv_store ON chat_conversations(store_id, last_message_at DESC, id DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_conv_order ON chat_conversations(order_id) WHERE order_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    conversation_id bigint NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    sender text NOT NULL CHECK (sender IN ('buyer','seller')),
+    body text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, id);
+  CREATE TABLE IF NOT EXISTS chat_reports (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    conversation_id bigint NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    reason text NOT NULL DEFAULT '',
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','resolved')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    resolved_at timestamptz,
+    resolved_by_email text
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_reports_status ON chat_reports(status, id DESC);
 `;
 
 // RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
@@ -624,6 +694,9 @@ const PG_RLS = `
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;
   ALTER TABLE store_verifications ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE chat_conversations ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE chat_reports ENABLE ROW LEVEL SECURITY;
 `;
 
 function toPgPlaceholders(sql) {

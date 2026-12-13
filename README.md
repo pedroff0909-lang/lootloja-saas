@@ -193,9 +193,9 @@ pedido. Na Vercel, os rewrites `/loja/*` e `/pedido/*` caem na função
 
 ## Conta, carteira, verificação e vitrine (pacote marketplace)
 
-Menu do painel (mobile-first): **Início, Produtos, Pedidos, Carteira,
-Conta** (+ **Admin** só para `ADMIN_EMAILS`). Planos ficam acessíveis pelo
-Início e por Conta → Perfil.
+Menu do painel (mobile-first): **Início, Produtos, Pedidos, Chat,
+Fornecedores, Carteira, Conta** (+ **Admin** só para `ADMIN_EMAILS`).
+Planos ficam acessíveis pelo Início e por Conta → Perfil.
 
 - **Conta → Perfil**: nome da loja, logo/foto (upload comprimido no
   navegador, mesmas validações de imagem do produto, ou URL), descrição
@@ -236,6 +236,53 @@ Loja pública do comprador (sem cadastro):
   (anti-inflação, chave como hash, sem dado pessoal). Eventos PostHog
   novos, sem PII: `favorite_added`, `favorite_removed`, `product_viewed`
   (só quando a visualização contou).
+
+
+## Fornecedores (plano Loja) e chat com o comprador
+
+**🏭 Fornecedores — benefício exclusivo do plano Loja (R$ 59,90/mês).**
+Lista de fornecedores de gift cards organizada por região — Brasil (23),
+EUA/globais (37), Europa (23) e China/Ásia (3), 86 no total — extraída
+dos fatos (nome + site comercial) do PDF enviado pelo Pedro em
+2026-12-13, material de 2020. Os 23 **destaques ⭐** são os melhores
+avaliados no material e/ou distribuidores/atacado, onde a revenda
+costuma sair mais barata; nenhum preço constava na fonte, então nenhum
+preço é prometido. A lista vive **só no servidor**
+([src/suppliers.js](src/suppliers.js)) e `GET /api/suppliers` barra
+Grátis, Pro e Loja vencido com 403 + convite de upgrade, sem vazar
+nenhum fornecedor. Na tela há busca, filtro "só destaques" e aviso
+honesto: lista de referência antiga, conferir reputação/região/moeda
+antes de comprar, LootLoja não garante fornecedor de terceiros, nunca
+pagar adiantado sem verificar. Links de afiliado/rastreamento do PDF
+foram limpos para o endereço direto. ⚠️ O PDF trazia aviso de copyright
+do autor: só fatos foram extraídos (nome/site), nenhum texto copiado —
+vale o Pedro confirmar que pode usar a lista comercialmente ou, melhor,
+ir substituindo pelos fornecedores que ele mesmo testar.
+
+**💬 Chat vendedor ↔ comprador** (todos os planos):
+
+- Comprador **sem cadastro** abre conversa na loja pública (nome +
+  mensagem, honeypot + rate limit) e recebe o link `/chat/<token>` para
+  voltar; o token também fica salvo no navegador dele. Quem comprou
+  conversa direto na **página do pedido** (uma conversa por pedido,
+  reutilizada). Só o hash do token fica no banco.
+- Vendedor responde no menu **Chat**, com **badge de não lidas**,
+  conversas ordenadas pela última mensagem e polling leve (15s) dos
+  dois lados — sem websocket pago.
+- Não lidas dos dois lados por marcador de leitura; abrir a conversa
+  marca como lida. Mensagens de texto até 1000 caracteres, sem upload;
+  links http/https clicáveis com `rel="noopener noreferrer nofollow"`.
+- Aviso anti-golpe fixo nos dois lados: nunca pagar fora do Pix oficial
+  da loja, nunca passar senha/código. E-mail/WhatsApp do comprador não
+  são expostos no chat.
+- Moderação mínima: vendedor **bloqueia/desbloqueia** a conversa;
+  comprador **denuncia** com motivo e o admin vê/resolve em
+  **Admin → Denúncias** (`chat_reports`, com RLS).
+- Isolamento por loja em todos os endpoints do vendedor (testado);
+  tabelas `chat_conversations`/`chat_messages`/`chat_reports` com
+  migração idempotente SQLite + Postgres e RLS. Mensagens com máscara
+  `ph-mask` no PostHog, token de chat removido dos eventos e
+  `chat_started` sem conteúdo nem PII.
 
 ## Monitoramento com PostHog (analytics, erros e sessão)
 
@@ -340,7 +387,7 @@ vendedores reais pagarem.
 
 ```
 api/index.js     entrypoint serverless da Vercel (exporta o handler)
-vercel.json      rewrites /api/*, /health, /webhooks/*, /loja/*, /pedido/* -> função
+vercel.json      rewrites /api/*, /health, /webhooks/*, /loja/*, /pedido/*, /chat/* -> função
 src/server.js    handler HTTP, API, webhook, regras de plano (listen só local)
 src/db.js        banco: Postgres (DATABASE_URL) ou SQLite local, mesma API
 src/auth.js      senha (scrypt), tokens, slug
@@ -348,7 +395,8 @@ src/asaas.js     cliente Asaas (mock sem chave; sandbox/produção por env)
 src/pix.js       Pix manual: BR Code copia-e-cola, QR SVG, admins
 src/email.js     templates + outbox (+ envio via Resend se configurado)
 src/analytics.js configuração pública do PostHog (POSTHOG_KEY/HOST)
-public/          telas (painel, loja pública /loja, pedido /pedido) — CDN na Vercel
+src/suppliers.js lista de fornecedores (só servidor; plano Loja)
+public/          telas (painel, loja /loja, pedido /pedido, chat /chat) — CDN na Vercel
 public/analytics.js  carrega o PostHog (só com chave) com máscaras de privacidade
 schema.sql       schema Postgres idempotente p/ colar no SQL Editor
 scripts/         backup/restauração do SQLite local (plano B/dev)

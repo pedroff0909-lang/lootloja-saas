@@ -238,7 +238,7 @@ CREATE TABLE IF NOT EXISTS payment_requests (
 INSERT INTO plans(code,name,price_cents,max_products,description) VALUES
   ('gratis','Grátis',0,5,'Até 5 produtos para começar'),
   ('pro','Pro',2990,100,'Até 100 produtos, entrega automática e relatórios'),
-  ('loja','Loja',5990,NULL,'Produtos ilimitados e recursos avançados')
+  ('loja','Loja',5990,NULL,'Produtos ilimitados, lista de fornecedores e recursos avançados')
 ON CONFLICT (code) DO NOTHING;
 
 -- RLS ligado em tudo, sem políticas públicas (ver cabeçalho).
@@ -295,3 +295,43 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;
   ALTER TABLE store_verifications ENABLE ROW LEVEL SECURITY;
+
+-- Chat vendedor <-> comprador (comprador sem cadastro, token como hash).
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  order_id bigint REFERENCES orders(id) ON DELETE SET NULL,
+  buyer_name text NOT NULL,
+  access_token_hash text NOT NULL UNIQUE,
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','blocked')),
+  buyer_last_read_message_id bigint NOT NULL DEFAULT 0,
+  seller_last_read_message_id bigint NOT NULL DEFAULT 0,
+  last_message_id bigint,
+  last_message_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_conv_store ON chat_conversations(store_id, last_message_at DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_conv_order ON chat_conversations(order_id) WHERE order_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  conversation_id bigint NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  sender text NOT NULL CHECK (sender IN ('buyer','seller')),
+  body text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_msg_conv ON chat_messages(conversation_id, id);
+CREATE TABLE IF NOT EXISTS chat_reports (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  conversation_id bigint NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  reason text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','resolved')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  resolved_at timestamptz,
+  resolved_by_email text
+);
+CREATE INDEX IF NOT EXISTS idx_chat_reports_status ON chat_reports(status, id DESC);
+ALTER TABLE chat_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_reports ENABLE ROW LEVEL SECURITY;

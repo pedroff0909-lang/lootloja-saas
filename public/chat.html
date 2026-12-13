@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070b1a">
+<title>Conversa com a loja — LootLoja</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="/" aria-label="LootLoja — início">
+    <span class="logo-mark" aria-hidden="true">🎮</span>
+    <span class="logo-text">Loot<em>Loja</em></span>
+  </a>
+  <p class="badge">💬 Chat com a loja</p>
+</header>
+
+<main class="store-main">
+  <section class="checkout-box chat-box" aria-label="Conversa com a loja">
+    <p class="hero-kicker">Conversa</p>
+    <h1 id="chatTitle">Carregando conversa…</h1>
+    <p class="chat-safety">🛡️ Nunca pague fora do Pix oficial da loja e nunca passe senha ou código para ninguém no chat. A loja nunca pede seu código de volta.</p>
+    <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+    <form id="chatForm" class="chat-form">
+      <label class="chat-input-label">Sua mensagem
+        <textarea name="message" rows="2" maxlength="1000" placeholder="Escreva para a loja…" required></textarea>
+      </label>
+      <button class="btn-primary" id="chatSubmit">Enviar</button>
+    </form>
+    <div class="row order-actions">
+      <button type="button" class="btn-ghost" id="refreshChat">↻ Atualizar</button>
+      <a class="btn-ghost btn-link" id="backToStore" href="/" hidden>Voltar para a loja</a>
+      <button type="button" class="btn-ghost danger" id="reportChat">Denunciar conversa</button>
+    </div>
+    <p class="form-hint">Guarde o link desta página para voltar à conversa e ver a resposta da loja. Não compartilhe o link: quem tiver ele lê a conversa.</p>
+  </section>
+  <p id="msg" class="toast" role="status" aria-live="polite"></p>
+</main>
+<script src="/analytics.js"></script>
+<script src="/chat-ui.js"></script>
+<script src="/chat.js"></script>
+</body>
+</html>

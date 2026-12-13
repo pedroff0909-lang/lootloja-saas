@@ -27,9 +27,24 @@
     </div>
     <p class="form-hint">Guarde o link desta página: é aqui que o código do produto aparece quando a loja confirmar o pagamento.</p>
   </section>
+  <section class="checkout-box chat-box" aria-label="Falar com a loja sobre o pedido">
+    <h2>💬 Falar com a loja</h2>
+    <p class="chat-safety">🛡️ Nunca pague fora do Pix oficial da loja e nunca passe senha ou código para ninguém no chat. A loja nunca pede seu código de volta.</p>
+    <div id="orderChatMessages" class="chat-messages" aria-live="polite" hidden></div>
+    <form id="orderChatForm" class="chat-form">
+      <label class="chat-input-label">Sua mensagem
+        <textarea name="message" rows="2" maxlength="1000" placeholder="Ex.: Oi! Já paguei o Pix, pode confirmar?" required></textarea>
+      </label>
+      <label class="hp-field" aria-hidden="true">Site
+        <input name="website" tabindex="-1" autocomplete="off">
+      </label>
+      <button class="btn-primary" id="orderChatSubmit">Enviar</button>
+    </form>
+  </section>
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
 <script src="/analytics.js"></script>
+<script src="/chat-ui.js"></script>
 <script src="/order.js"></script>
 </body>
 </html>

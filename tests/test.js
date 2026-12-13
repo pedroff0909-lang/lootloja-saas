@@ -1222,6 +1222,178 @@ async function main() {
       assert.ok(r.data.support.faq.length >= 3, 'FAQ aparece mesmo sem contato');
       ok('suporte configurável por env com FAQ e fallback honesto');
 
+      // ---------- Fornecedores: exclusivo do plano Loja ativo ----------
+      r = await elisa('/api/suppliers');
+      assert.strictEqual(r.status, 403, 'Grátis não acessa fornecedores');
+      assert.strictEqual(r.data.upgrade, true);
+      assert.strictEqual(r.data.requiredPlan, 'loja');
+      assert.ok(!JSON.stringify(r.data).includes('nuuvem.com'),
+        'resposta de upgrade não vaza nenhum fornecedor');
+      r = await carla('/api/suppliers');
+      assert.strictEqual(r.status, 403, 'Pro também não acessa fornecedores');
+      assert.strictEqual(r.data.currentPlan, 'pro');
+      const elisaMe = (await elisa('/api/me')).data;
+      assert.strictEqual(elisaMe.suppliersAccess, false);
+      r = await admin('/api/admin/stores/activate',
+        post({ code: elisaMe.store.code, plan: 'loja', days: 30, origin: 'cortesia' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await elisa('/api/me');
+      assert.strictEqual(r.data.suppliersAccess, true, 'Loja ativo libera fornecedores');
+      r = await elisa('/api/suppliers');
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data).slice(0, 200));
+      assert.ok(r.data.suppliers.total >= 80, 'lista completa de fornecedores');
+      assert.strictEqual(r.data.suppliers.categories.length, 4, 'Brasil/EUA/Europa/Ásia');
+      assert.ok(r.data.suppliers.highlights >= 15, 'destaques marcados');
+      assert.match(r.data.suppliers.notice, /não garante fornecedores/);
+      const allSuppliers = r.data.suppliers.categories.flatMap((c) => c.suppliers);
+      assert.ok(allSuppliers.every((x) => /^https?:\/\//.test(x.url) && x.name),
+        'todo fornecedor tem nome e site');
+      assert.ok(allSuppliers.some((x) => x.highlight && /nuuvem/i.test(x.name)),
+        'destaque brasileiro presente');
+      assert.ok(!JSON.stringify(allSuppliers).includes('gclid='),
+        'links sem rastreamento de afiliado');
+      // Venceu o Loja: volta a barrar.
+      await setPeriodEndByStoreCode(elisaMe.store.code,
+        new Date(Date.now() - 86400000).toISOString());
+      r = await elisa('/api/suppliers');
+      assert.strictEqual(r.status, 403, 'Loja vencido perde os fornecedores');
+      assert.strictEqual(r.data.currentPlan, 'gratis');
+      ok('fornecedores barrados para Grátis/Pro/vencido e liberados no Loja ativo');
+
+      // ---------- Chat vendedor <-> comprador ----------
+      const compradorChat = client(pixBase);
+      r = await compradorChat(`/api/public/stores/${elisaSlug}/chat`, post({
+        name: 'Robô', message: 'spam', website: 'http://spam.example' }));
+      assert.strictEqual(r.status, 400, 'honeypot barra abertura de chat de robô');
+      r = await compradorChat(`/api/public/stores/${elisaSlug}/chat`, post({
+        name: 'Comprador Chat', message: 'Oi! O gift card é de qual região?' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const chatToken = r.data.accessToken;
+      const conversationId = r.data.conversation.id;
+      assert.ok(chatToken && r.data.chatUrl.includes(`/chat/${chatToken}`));
+      assert.strictEqual(r.data.conversation.messages.length, 1);
+      assert.match(r.data.conversation.safety, /Nunca pague fora do Pix/);
+      r = await compradorChat('/api/public/chat/token-errado-123');
+      assert.strictEqual(r.status, 404, 'token de conversa errado é 404');
+      r = await compradorChat(`/api/public/chat/${chatToken}/messages`,
+        post({ message: 'x'.repeat(1001) }));
+      assert.strictEqual(r.status, 400, 'mensagem acima do limite é recusada');
+      // Vendedor vê com não lida; outra loja não vê nem acessa.
+      r = await elisa('/api/messages');
+      assert.strictEqual(r.status, 200);
+      const listed = r.data.conversations.find((c) => c.id === conversationId);
+      assert.ok(listed && listed.unread === 1, 'não lida para o vendedor');
+      assert.strictEqual(r.data.unreadTotal, 1);
+      r = await elisa('/api/me');
+      assert.strictEqual(r.data.unreadMessages, 1, 'badge de não lidas no /api/me');
+      r = await davi('/api/messages');
+      assert.ok(!r.data.conversations.some((c) => c.id === conversationId),
+        'ISOLAMENTO: outra loja não lista a conversa');
+      r = await davi(`/api/messages/${conversationId}`);
+      assert.strictEqual(r.status, 404, 'ISOLAMENTO: outra loja não abre a conversa');
+      r = await davi(`/api/messages/${conversationId}/messages`, post({ message: 'invasão' }));
+      assert.strictEqual(r.status, 404, 'ISOLAMENTO: outra loja não responde');
+      // Vendedor abre (zera não lidas) e responde; comprador vê não lida.
+      r = await elisa(`/api/messages/${conversationId}`);
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.conversation.unread, 1);
+      r = await elisa('/api/messages');
+      assert.strictEqual(r.data.unreadTotal, 0, 'abrir marca como lida');
+      r = await elisa(`/api/messages/${conversationId}/messages`,
+        post({ message: 'Oi! É região Brasil, entrega na hora. Veja https://exemplo.com/ajuda' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      r = await compradorChat(`/api/public/chat/${chatToken}`);
+      assert.strictEqual(r.data.conversation.unread, 1, 'resposta não lida para o comprador');
+      assert.strictEqual(r.data.conversation.messages.length, 2);
+      assert.strictEqual(r.data.conversation.messages[1].sender, 'seller');
+      r = await compradorChat(`/api/public/chat/${chatToken}`);
+      assert.strictEqual(r.data.conversation.unread, 0, 'comprador leu: zera');
+      r = await compradorChat(`/api/public/chat/${chatToken}/messages`,
+        post({ message: 'Perfeito, vou comprar!' }));
+      assert.strictEqual(r.status, 201);
+      r = await elisa('/api/messages');
+      assert.strictEqual(r.data.unreadTotal, 1, 'nova mensagem do comprador conta de novo');
+      assert.strictEqual(r.data.conversations[0].id, conversationId,
+        'lista ordenada pela última mensagem');
+      ok('chat abre sem cadastro, responde dos dois lados, não lidas e isolamento');
+
+      // Bloqueio e denúncia.
+      r = await elisa(`/api/messages/${conversationId}/block`, post({}));
+      assert.strictEqual(r.status, 200);
+      r = await compradorChat(`/api/public/chat/${chatToken}/messages`,
+        post({ message: 'ainda aí?' }));
+      assert.strictEqual(r.status, 403, 'conversa bloqueada barra o comprador');
+      r = await elisa(`/api/messages/${conversationId}/messages`, post({ message: 'oi' }));
+      assert.strictEqual(r.status, 403, 'bloqueada também barra o vendedor até desbloquear');
+      r = await elisa(`/api/messages/${conversationId}/unblock`, post({}));
+      assert.strictEqual(r.status, 200);
+      r = await compradorChat(`/api/public/chat/${chatToken}/report`,
+        post({ reason: 'Pediu pagamento fora do Pix' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      r = await elisa('/api/admin/chat-reports');
+      assert.strictEqual(r.status, 403, 'não-admin não vê denúncias');
+      r = await admin('/api/admin/chat-reports');
+      assert.strictEqual(r.status, 200);
+      const report = r.data.reports.find((x) => x.conversationId === conversationId);
+      assert.ok(report && report.status === 'pending' && report.storeSlug === elisaSlug);
+      r = await admin(`/api/admin/chat-reports/${report.id}/resolve`, post({}));
+      assert.strictEqual(r.status, 200);
+      r = await admin(`/api/admin/chat-reports/${report.id}/resolve`, post({}));
+      assert.strictEqual(r.status, 409, 'resolver duas vezes é recusado');
+      ok('bloqueio encerra a conversa e denúncia chega ao admin');
+
+      // Chat pela página do pedido: uma conversa por pedido.
+      const compradorPedido = client(pixBase);
+      r = await compradorPedido(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: promoProduct.id, name: 'Comprador Pedido',
+        email: `comprador-pedido-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const orderToken = r.data.accessToken;
+      const orderIdChat = r.data.order.id;
+      r = await compradorPedido(`/api/public/orders/${orderToken}/chat`);
+      assert.strictEqual(r.data.conversation, null, 'sem conversa antes da 1ª mensagem');
+      r = await compradorPedido(`/api/public/orders/${orderToken}/chat`,
+        post({ message: 'Oi! Já paguei o Pix, pode confirmar?' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const orderConversationId = r.data.conversation.id;
+      assert.strictEqual(r.data.conversation.orderId, orderIdChat);
+      assert.strictEqual(r.data.conversation.buyerName, 'Comprador Pedido');
+      r = await compradorPedido(`/api/public/orders/${orderToken}/chat`,
+        post({ message: 'Obrigado!' }));
+      assert.strictEqual(r.data.conversation.id, orderConversationId,
+        'mesma conversa do pedido, sem duplicar');
+      assert.strictEqual(r.data.conversation.messages.length, 2);
+      r = await compradorPedido('/api/public/orders/token-errado/chat',
+        post({ message: 'oi' }));
+      assert.strictEqual(r.status, 404, 'token de pedido errado não abre chat');
+      r = await elisa('/api/messages');
+      const orderListed = r.data.conversations.find((c) => c.id === orderConversationId);
+      assert.ok(orderListed && orderListed.orderId === orderIdChat
+        && orderListed.orderProductName, 'vendedor vê a conversa ligada ao pedido');
+      ok('chat pela página do pedido reutiliza a conversa do pedido');
+
+      // Rate limit de mensagens do comprador (20 em 10 min por conversa).
+      let chatStatus = 0;
+      for (let i = 0; i < 25; i++) {
+        r = await compradorChat(`/api/public/chat/${chatToken}/messages`,
+          post({ message: `mensagem ${i}` }));
+        chatStatus = r.status;
+        if (chatStatus === 429) break;
+        assert.strictEqual(chatStatus, 201, `mensagem ${i} dentro do limite`);
+      }
+      assert.strictEqual(chatStatus, 429, 'spam de mensagens recebe 429');
+      // Front: evento sem conteúdo, máscara nas mensagens, lista fora do público.
+      const chatUiJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat-ui.js'), 'utf8');
+      assert.ok(chatUiJs.includes('ph-mask'), 'mensagens mascaradas no PostHog');
+      assert.ok(chatUiJs.includes('noopener noreferrer nofollow'), 'links seguros no chat');
+      const storeJsChat = fs.readFileSync(path.join(__dirname, '..', 'public', 'store.js'), 'utf8');
+      assert.ok(storeJsChat.includes("'chat_started'"), 'evento chat_started na loja pública');
+      const appJsSuppliers = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      assert.ok(!appJsSuppliers.includes('nuuvem.com') && !storeJsChat.includes('nuuvem.com'),
+        'lista de fornecedores não está no front público');
+      ok('rate limit do chat, máscaras e lista de fornecedores só no servidor');
+
+
     } finally {
       pixServer.kill('SIGTERM');
     }

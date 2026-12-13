@@ -81,9 +81,29 @@
     <div id="orderPixBox" class="ph-no-capture"></div>
   </section>
 
+  <section id="chatBox" class="checkout-box chat-box" aria-label="Falar com a loja">
+    <h2>💬 Falar com a loja</h2>
+    <p class="section-sub">Dúvida sobre um produto ou pedido? Mande mensagem sem cadastro. Guarde o link da conversa para ver a resposta.</p>
+    <p class="chat-safety">🛡️ Nunca pague fora do Pix oficial da loja e nunca passe senha ou código para ninguém no chat.</p>
+    <form id="chatOpenForm">
+      <label>Seu nome *
+        <input name="name" placeholder="Como a loja pode te chamar" autocomplete="name" maxlength="80" required>
+      </label>
+      <label>Sua mensagem *
+        <textarea name="message" rows="3" maxlength="1000" placeholder="Ex.: Oi! O gift card é de qual região?" required></textarea>
+      </label>
+      <label class="hp-field" aria-hidden="true">Site
+        <input name="website" tabindex="-1" autocomplete="off">
+      </label>
+      <button class="btn-primary" id="chatOpenSubmit">Enviar mensagem</button>
+    </form>
+    <div id="chatOpened" hidden></div>
+  </section>
+
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
 <script src="/analytics.js"></script>
+<script src="/chat-ui.js"></script>
 <script src="/store.js"></script>
 </body>
 </html>

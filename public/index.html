@@ -97,6 +97,8 @@
       <button type="button" data-section="overview" aria-current="page" aria-label="Visão geral"><span class="nav-icon" aria-hidden="true">🏠</span><span class="nav-label">Início</span></button>
       <button type="button" data-section="products" aria-label="Produtos"><span class="nav-icon" aria-hidden="true">📦</span><span class="nav-label">Produtos</span></button>
       <button type="button" data-section="orders" aria-label="Pedidos"><span class="nav-icon" aria-hidden="true">🧾</span><span class="nav-label">Pedidos</span></button>
+      <button type="button" data-section="messages" aria-label="Mensagens"><span class="nav-icon" aria-hidden="true">💬</span><span class="nav-label">Chat</span><span class="nav-badge" id="unreadBadge" hidden></span></button>
+      <button type="button" data-section="suppliers" aria-label="Fornecedores"><span class="nav-icon" aria-hidden="true">🏭</span><span class="nav-label">Fornec.</span></button>
       <button type="button" data-section="wallet" aria-label="Minha carteira"><span class="nav-icon" aria-hidden="true">👛</span><span class="nav-label">Carteira</span></button>
       <button type="button" data-section="settings" aria-label="Minha conta"><span class="nav-icon" aria-hidden="true">👤</span><span class="nav-label">Conta</span></button>
       <button type="button" data-section="admin" id="adminNav" hidden aria-label="Administração"><span class="nav-icon" aria-hidden="true">🛡️</span><span class="nav-label">Admin</span></button>
@@ -228,6 +230,36 @@
         <ul id="products" class="product-grid"></ul>
       </div>
 
+
+      <div class="panel-section" data-panel="messages" hidden>
+        <h2>Mensagens</h2>
+        <p class="section-sub">Conversas dos compradores com a sua loja. Responda aqui — nunca peça senha ou código de volta, e nunca receba pagamento fora do Pix oficial da loja.</p>
+        <div class="chat-layout">
+          <div id="conversationsList" class="conversations-list" aria-label="Conversas"></div>
+          <div id="conversationBox" class="conversation-box" hidden>
+            <div class="conversation-head">
+              <strong id="conversationTitle" class="ph-mask">Conversa</strong>
+              <div class="row">
+                <button type="button" class="btn-ghost" id="refreshConversation">↻ Atualizar</button>
+                <button type="button" class="btn-ghost danger" id="blockConversation">Bloquear</button>
+              </div>
+            </div>
+            <div id="sellerChatMessages" class="chat-messages" aria-live="polite"></div>
+            <form id="sellerChatForm" class="chat-form">
+              <label class="chat-input-label">Sua resposta
+                <textarea name="message" rows="2" maxlength="1000" placeholder="Responda o comprador…" required></textarea>
+              </label>
+              <button class="btn-primary" id="sellerChatSubmit">Enviar</button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-section" data-panel="suppliers" hidden>
+        <h2>🏭 Fornecedores</h2>
+        <div id="suppliersBox" aria-live="polite"></div>
+      </div>
+
       <div class="panel-section" data-panel="wallet" hidden>
         <h2>Minha carteira</h2>
         <p class="section-sub">Resumo das suas vendas confirmadas. O dinheiro cai <strong>direto na sua chave Pix</strong> — o LootLoja não segura saldo nem cobra comissão.</p>
@@ -283,6 +315,7 @@
             <p class="price">R$ 59,90<small>/mês</small></p>
             <ul>
               <li>Tudo do Pro</li>
+              <li>🏭 Lista de fornecedores de gift cards (Brasil, EUA, Europa e Ásia)</li>
               <li>Equipe e permissões</li>
               <li>Recuperação de carrinho</li>
               <li>Suporte prioritário</li>
@@ -435,6 +468,7 @@
           <button type="button" role="tab" aria-selected="true" data-admin-tab="approvals">✅ Aprovações Pix</button>
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="stores">🏪 Lojas e planos</button>
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="verifications">✓ Verificações</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="reports">🚩 Denúncias</button>
         </div>
 
         <div data-admin-panel="approvals">
@@ -445,6 +479,11 @@
         <div data-admin-panel="verifications" hidden>
           <p class="section-sub">Vendedores que pediram o selo de loja verificada. Aprove só lojas que você reconhece como reais — o selo ✓ aparece na loja pública.</p>
           <div id="adminVerifications" class="admin-requests"></div>
+        </div>
+
+        <div data-admin-panel="reports" hidden>
+          <p class="section-sub">Denúncias de conversas feitas por compradores. Analise a loja e resolva quando tiver tratado o caso.</p>
+          <div id="adminChatReports" class="admin-requests"></div>
         </div>
 
         <div data-admin-panel="stores" hidden>
@@ -505,6 +544,7 @@
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
 <script src="/analytics.js"></script>
+<script src="chat-ui.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

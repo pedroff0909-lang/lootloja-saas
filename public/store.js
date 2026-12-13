@@ -308,3 +308,49 @@ async function loadStore() {
   }
 }
 loadStore();
+
+/* Chat com a loja: abre conversa sem cadastro e entrega o link /chat/<token>
+   para o comprador voltar. O token também fica salvo neste navegador. */
+const chatTokenKey = `lootloja:chat:${slug}`;
+function showChatOpened(token) {
+  const box = $('#chatOpened');
+  box.hidden = false;
+  box.innerHTML = `
+    <div class="pix-box">
+      <h3>Mensagem enviada! 💬</h3>
+      <p class="section-sub">A loja responde nesta conversa. Guarde o link abaixo para voltar e ver a resposta — não compartilhe, quem tiver o link lê a conversa.</p>
+      <label>Link da sua conversa
+        <input readonly value="${escapeHtml(location.origin + '/chat/' + token)}">
+      </label>
+      <div class="row">
+        <a class="btn-primary btn-link" href="/chat/${encodeURIComponent(token)}">Abrir conversa →</a>
+        <button type="button" class="btn-ghost" id="copyChatLink">Copiar link</button>
+      </div>
+    </div>`;
+  $('#copyChatLink').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(`${location.origin}/chat/${token}`); msg('Link da conversa copiado! 📋'); }
+    catch { msg('Não consegui copiar automaticamente. Selecione o link e copie manualmente.', 'error'); }
+  });
+}
+try {
+  const savedChatToken = localStorage.getItem(chatTokenKey);
+  if (savedChatToken) showChatOpened(savedChatToken);
+} catch { /* navegador sem storage */ }
+$('#chatOpenForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const data = Object.fromEntries(new FormData(form).entries());
+  const submit = $('#chatOpenSubmit');
+  submit.disabled = true;
+  try {
+    const d = await api(`/api/public/stores/${encodeURIComponent(slug)}/chat`, {
+      method: 'POST', body: JSON.stringify(data),
+    });
+    analytics.capture('chat_started', { store_slug: slug, source: 'store' });
+    try { localStorage.setItem(chatTokenKey, d.accessToken); } catch { /* sem storage */ }
+    form.hidden = true;
+    showChatOpened(d.accessToken);
+    msg(d.message);
+    $('#chatOpened').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (err) { msg(err.message, 'error'); } finally { submit.disabled = false; }
+});
