@@ -1,20 +1,40 @@
 'use strict';
+// Camada de banco do LootLoja — uma API async, dois motores:
+//
+//   DATABASE_URL definida  -> Postgres na nuvem (Supabase/Neon) via driver `pg`.
+//                             É o modo de produção na Vercel (serverless):
+//                             nada é gravado no filesystem.
+//   DATABASE_URL ausente   -> SQLite local em arquivo (node:sqlite, sem
+//                             dependência). É o modo de desenvolvimento,
+//                             testes locais e do plano B no Render (Docker).
+//
+// Todo o resto do app usa só esta interface, com SQL portável e placeholders
+// `?` (traduzidos para $1, $2... no Postgres):
+//   await db.get(sql, ...params)   -> primeira linha ou undefined
+//   await db.all(sql, ...params)   -> todas as linhas
+//   await db.run(sql, ...params)   -> { changes, lastInsertRowid }
+//   await db.transaction(async (tx) => { ... use tx.get/all/run ... })
+//
+// Regras para o SQL continuar portável entre os dois motores:
+// - datas/horas sempre como parâmetro ISO gerado no JS (nada de datetime('now'));
+// - booleanos como TRUE/FALSE (o SQLite aceita, valendo 1/0);
+// - "INSERT ... ON CONFLICT DO NOTHING" em vez de INSERT OR IGNORE;
+// - INSERT com "RETURNING id" quando precisar do id criado.
+
 const fs = require('node:fs');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'lootloja.db');
+const DATABASE_URL = process.env.DATABASE_URL || '';
 
-function openDb(dbPath = DB_PATH) {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  migrate(db);
-  return db;
-}
+const PLANS = [
+  ['gratis', 'Grátis', 0, 5, 'Até 5 produtos para começar'],
+  ['pro', 'Pro', 2990, 100, 'Até 100 produtos, entrega automática e relatórios'],
+  ['loja', 'Loja', 5990, null, 'Produtos ilimitados e recursos avançados'],
+];
 
-function migrate(db) {
-  db.exec(`
+// ---------------------------------------------------------------- SQLite ----
+const SQLITE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -155,18 +175,318 @@ function migrate(db) {
     details_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
-  `);
-  const seed = db.prepare('INSERT OR IGNORE INTO plans(code,name,price_cents,max_products,description) VALUES (?,?,?,?,?)');
-  seed.run('gratis', 'Grátis', 0, 5, 'Até 5 produtos para começar');
-  seed.run('pro', 'Pro', 2990, 100, 'Até 100 produtos, entrega automática e relatórios');
-  seed.run('loja', 'Loja', 5990, null, 'Produtos ilimitados e recursos avançados');
+`;
+
+function createSqliteDb(dbPath = DB_PATH) {
+  const { DatabaseSync } = require('node:sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  raw.exec(SQLITE_SCHEMA);
+  const seed = raw.prepare(
+    'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES (?,?,?,?,?) ON CONFLICT(code) DO NOTHING');
+  for (const plan of PLANS) seed.run(...plan);
+
+  const api = {
+    kind: 'sqlite',
+    async get(sql, ...params) { return raw.prepare(sql).get(...params); },
+    async all(sql, ...params) { return raw.prepare(sql).all(...params); },
+    async run(sql, ...params) {
+      // Com RETURNING, o node:sqlite devolve a linha via .get(); sem ele, via .run().
+      if (/\bRETURNING\b/i.test(sql)) {
+        const row = raw.prepare(sql).get(...params);
+        return { changes: row ? 1 : 0, lastInsertRowid: row ? Number(row.id) : null };
+      }
+      const info = raw.prepare(sql).run(...params);
+      return { changes: Number(info.changes), lastInsertRowid: Number(info.lastInsertRowid) };
+    },
+    async transaction(fn) {
+      raw.exec('BEGIN');
+      try { const result = await fn(api); raw.exec('COMMIT'); return result; }
+      catch (err) { try { raw.exec('ROLLBACK'); } catch { /* já sem transação */ } throw err; }
+    },
+    async close() { raw.close(); },
+  };
+  return api;
 }
 
-// node:sqlite não tem helper de transação; fazemos BEGIN/COMMIT/ROLLBACK explícitos.
-function transaction(db, fn) {
-  db.exec('BEGIN');
-  try { const result = fn(); db.exec('COMMIT'); return result; }
-  catch (err) { try { db.exec('ROLLBACK'); } catch { /* já sem transação */ } throw err; }
+// -------------------------------------------------------------- Postgres ----
+// Mesmo desenho do schema.sql (que é a versão para colar no SQL Editor do
+// Supabase). O app também aplica este DDL sozinho na primeira consulta de
+// cada instância, de forma idempotente, para não quebrar se o schema ainda
+// não tiver sido colado manualmente.
+const PG_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS users (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL,
+    email text NOT NULL UNIQUE,
+    password_hash text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS stores (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner_user_id bigint NOT NULL REFERENCES users(id),
+    name text NOT NULL,
+    slug text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS memberships (
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL DEFAULT 'owner' CHECK (role IN ('owner','admin','staff')),
+    PRIMARY KEY (store_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS password_resets (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS plans (
+    code text PRIMARY KEY,
+    name text NOT NULL,
+    price_cents integer NOT NULL,
+    max_products integer,
+    description text NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL UNIQUE REFERENCES stores(id) ON DELETE CASCADE,
+    plan_code text NOT NULL DEFAULT 'gratis' REFERENCES plans(code),
+    pending_plan_code text REFERENCES plans(code),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','past_due','canceled')),
+    provider text,
+    provider_customer_id text,
+    provider_subscription_id text,
+    current_period_end timestamptz,
+    grace_until timestamptz,
+    canceled_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS products (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    description text NOT NULL DEFAULT '',
+    price_cents integer NOT NULL CHECK (price_cents >= 0),
+    active boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_products_store ON products(store_id, active);
+  CREATE TABLE IF NOT EXISTS stock_codes (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    product_id bigint NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    code text NOT NULL,
+    status text NOT NULL DEFAULT 'available' CHECK (status IN ('available','delivered')),
+    delivered_order_id bigint,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_stock_codes_available
+    ON stock_codes(product_id, status) WHERE status = 'available';
+  CREATE TABLE IF NOT EXISTS customers (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    email text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (store_id, email)
+  );
+  CREATE TABLE IF NOT EXISTS orders (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    product_id bigint NOT NULL REFERENCES products(id),
+    customer_id bigint REFERENCES customers(id),
+    status text NOT NULL DEFAULT 'paid' CHECK (status IN ('pending','paid','delivered','canceled','refunded')),
+    total_cents integer NOT NULL,
+    delivered_code text,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS payments (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    subscription_id bigint REFERENCES subscriptions(id),
+    provider text NOT NULL,
+    provider_payment_id text UNIQUE,
+    plan_code text REFERENCES plans(code),
+    amount_cents integer NOT NULL,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','overdue','canceled','refunded')),
+    invoice_url text,
+    pix_payload text,
+    due_date date,
+    paid_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS webhook_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider text NOT NULL,
+    event_id text NOT NULL,
+    event_type text NOT NULL,
+    payload_json jsonb NOT NULL,
+    processed_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (provider, event_id)
+  );
+  CREATE TABLE IF NOT EXISTS email_outbox (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint REFERENCES stores(id) ON DELETE SET NULL,
+    to_email text NOT NULL,
+    template text NOT NULL,
+    subject text NOT NULL,
+    body text NOT NULL,
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','failed')),
+    provider text NOT NULL DEFAULT 'mock',
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at timestamptz
+  );
+  CREATE TABLE IF NOT EXISTS audit_log (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint REFERENCES stores(id) ON DELETE SET NULL,
+    user_id bigint REFERENCES users(id) ON DELETE SET NULL,
+    action text NOT NULL,
+    details_json jsonb NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+`;
+
+// RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
+// impede acesso direto pelas chaves anon/authenticated (API pública). O app
+// conecta como dono do banco (role postgres), que não é barrado pelo RLS, e
+// o isolamento entre lojas é feito em toda consulta com filtro por store_id.
+const PG_RLS = `
+  ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE stores ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE password_resets ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE plans ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE stock_codes ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+`;
+
+function toPgPlaceholders(sql) {
+  let i = 0;
+  return sql.replace(/\?/g, () => `$${++i}`);
 }
 
-module.exports = { openDb, DB_PATH, transaction };
+function createPostgresDb(connectionString = DATABASE_URL) {
+  const { Pool, types } = require('pg');
+  // bigint (ids e COUNT) volta como string por padrão; queremos number.
+  types.setTypeParser(20, (v) => Number(v));
+  const needsSsl = /supabase\.co|neon\.tech|sslmode=(require|verify)/i.test(connectionString)
+    || process.env.PGSSLMODE === 'require';
+  const pool = new Pool({
+    connectionString,
+    // Serverless: cada instância da Vercel abre poucas conexões; quem
+    // concentra de verdade é o pooler do Supabase (porta 6543).
+    max: Number(process.env.PG_POOL_MAX || 2),
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 10_000,
+    ...(needsSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+  });
+  pool.on('error', (err) => {
+    console.log(JSON.stringify({ level: 'error', msg: 'pg_pool_error', error: String(err.message || err) }));
+  });
+
+  let migrated = null;
+  function ensureSchema() {
+    if (!migrated) {
+      migrated = (async () => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          // Trava para duas instâncias frias não rodarem o DDL ao mesmo tempo.
+          await client.query('SELECT pg_advisory_xact_lock(727272)');
+          await client.query(PG_SCHEMA);
+          await client.query(PG_RLS);
+          for (const plan of PLANS) {
+            await client.query(
+              'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(code) DO NOTHING',
+              plan);
+          }
+          await client.query('COMMIT');
+        } catch (err) {
+          try { await client.query('ROLLBACK'); } catch { /* já sem transação */ }
+          migrated = null; // permite tentar de novo na próxima requisição
+          throw err;
+        } finally {
+          client.release();
+        }
+      })();
+    }
+    return migrated;
+  }
+
+  function wrap(runQuery) {
+    return {
+      kind: 'postgres',
+      async get(sql, ...params) {
+        const { rows } = await runQuery(toPgPlaceholders(sql), params);
+        return rows[0];
+      },
+      async all(sql, ...params) {
+        const { rows } = await runQuery(toPgPlaceholders(sql), params);
+        return rows;
+      },
+      async run(sql, ...params) {
+        const result = await runQuery(toPgPlaceholders(sql), params);
+        const row = result.rows && result.rows[0];
+        return {
+          changes: result.rowCount || 0,
+          lastInsertRowid: row && row.id !== undefined ? Number(row.id) : null,
+        };
+      },
+    };
+  }
+
+  const api = wrap(async (sql, params) => {
+    await ensureSchema();
+    return pool.query(sql, params);
+  });
+  api.transaction = async (fn) => {
+    await ensureSchema();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(wrap((sql, params) => client.query(sql, params)));
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* já sem transação */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+  api.close = async () => { await pool.end(); };
+  return api;
+}
+
+// ----------------------------------------------------------------- geral ----
+let singleton = null;
+function getDb() {
+  if (!singleton) singleton = DATABASE_URL ? createPostgresDb() : createSqliteDb();
+  return singleton;
+}
+// Compatibilidade com o nome antigo (scripts e testes).
+function openDb() { return getDb(); }
+
+module.exports = { getDb, openDb, createSqliteDb, createPostgresDb, DB_PATH, DATABASE_URL };

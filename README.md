@@ -1,102 +1,144 @@
-# LootLoja — base de produção do SaaS 🎮
+# LootLoja — SaaS para vendedores de jogos 🎮
 
-SaaS para vendedores de jogos: cada vendedor cria a conta, ganha a própria loja,
-cadastra produtos e códigos, recebe pedidos com entrega automática e assina
-um plano mensal (Grátis / Pro R$ 29,90 / Loja R$ 59,90 — preços ainda como hipótese).
+Cada vendedor cria a conta, ganha a própria loja, cadastra produtos e
+códigos, recebe pedidos com entrega automática e assina um plano mensal
+(Grátis / Pro R$ 29,90 / Loja R$ 59,90 — preços ainda como hipótese).
 
-> **Situação honesta:** o código está pronto e testado localmente, mas **ainda não
-> está cobrando ninguém**. Sem a chave do Asaas, o pagamento roda em **mock**
-> (simulação local). Cobrança real só depois da conta aprovada e dos testes em sandbox.
+> **Situação honesta:** o código está pronto e testado, mas **ainda não está
+> cobrando ninguém**. Sem a chave do Asaas, o pagamento roda em **mock**
+> (simulação). Cobrança real só depois da conta aprovada e dos testes em
+> sandbox.
 
-## Como rodar (local, grátis)
+## Arquitetura (decisão de 2026-12-12: começar grátis)
 
-Pré-requisito: Node.js 22 ou mais novo. Não precisa instalar dependências.
+| Peça | Onde roda | Custo no começo |
+|---|---|---|
+| App (API + telas) | **Vercel** serverless (`api/index.js` + `public/`) | Grátis (Hobby) |
+| Banco de dados | **Postgres no Supabase** via `DATABASE_URL` | Grátis |
+| Pagamento | Asaas (mock sem chave) | Sem mensalidade; taxa por cobrança |
+| Plano B | Render/Docker com SQLite em disco (`render.yaml`, `Dockerfile`) | ~US$ 7,25/mês |
+
+O mesmo código roda nos dois jeitos: com `DATABASE_URL` definida usa
+Postgres (produção na Vercel, nada gravado em arquivo); sem ela, usa SQLite
+local em `data/lootloja.db` (desenvolvimento, testes e plano B no Render).
+A camada única é `src/db.js` (API async `get/all/run/transaction`, SQL
+portável com placeholders `?`).
+
+## Rodar local (grátis)
+
+Pré-requisito: Node.js 22 ou mais novo.
 
 ```bash
 cd lootloja-saas
-npm start
-# abra http://localhost:3000
+npm install     # só o driver pg; o modo SQLite não precisa dele
+npm start       # http://localhost:3000 (SQLite local)
 ```
 
-## Como testar
+## Testes
 
 ```bash
 npm run check   # sintaxe de todos os arquivos JS
-npm test        # sobe o servidor e exercita tudo de ponta a ponta
+npm test        # suíte completa contra SQLite descartável (15 verificações)
 ```
 
-O teste prova: cadastro, login, isolamento entre lojas (usuário B não acessa
-dados da loja A), limite de 5 produtos do plano Grátis, entrega automática de
-código, checkout mock, webhook liberando o plano Pro, webhook repetido sem
-efeito duplicado, recuperação de senha com e-mail na outbox, `/health` e
-backup + restauração conferidos.
-
-Backup e restauração manuais:
+A mesma suíte roda contra um Postgres real descartável:
 
 ```bash
-npm run backup                          # gera backups/lootloja-<data>.db
-npm run restore -- backups/arquivo.db   # restaura (pare o servidor antes)
+TEST_DATABASE_URL=postgres://usuario:senha@localhost:5432/lootloja_teste npm test
 ```
 
-## As 13 peças — onde cada uma está
+Ela prova: cadastro, login, isolamento entre lojas (usuário B não acessa
+dados da loja A), limite de 5 produtos do plano Grátis, entrega automática
+de código (inclusive com pedidos simultâneos no Postgres), checkout mock,
+webhook liberando o plano Pro, webhook repetido sem efeito duplicado,
+recuperação de senha com e-mail na outbox e `/health`. Backup/restauração
+de arquivo é testado no modo SQLite; no Postgres, backup é do provedor.
 
-| # | Peça | Estado |
-|---|---|---|
-| 1 | Servidor 24h | Código pronto: `src/server.js` + `Dockerfile` com healthcheck. Falta contratar/ativar a hospedagem. |
-| 2 | Domínio | Documentado abaixo. Falta escolher/comprar. |
-| 3 | Banco de dados | SQLite local (`data/lootloja.db`) + `schema.sql` Postgres/Supabase multi-tenant para produção. |
-| 4 | Login | Pronto: cadastro, login, logout, recuperação de senha com token de 1h, senha com hash scrypt, cookie httpOnly. |
-| 5 | Permissões/isolamento | Pronto e testado: toda consulta é filtrada pela loja do usuário logado; RLS no `schema.sql`. |
-| 6 | API | Pronta: REST para auth, loja, produtos, códigos, clientes, pedidos e assinatura, com validação. |
-| 7 | Gateway (Asaas) | Cliente pronto (`src/asaas.js`), mock sem chave. Falta a conta aprovada + chave em sandbox, depois produção. |
-| 8 | Webhook | Pronto e testado: token de verificação, idempotência, libera/rebaixa plano. Falta cadastrar a URL no Asaas. |
-| 9 | Assinatura mensal | Pronta: planos, limites, status ativa/pendente/atrasada, tolerância de 5 dias e rebaixamento, cancelamento. |
-| 10 | E-mail transacional | Fila/outbox + templates pt-BR prontos. Sem provedor, ficam na outbox; com `RESEND_API_KEY` + `EMAIL_FROM`, envia de verdade. |
-| 11 | Cofre de segredos | `.env.example` só com placeholders, `.gitignore` protegendo `.env`/banco/backups, segredos só por variável de ambiente. |
-| 12 | Monitoramento | `/health` + logs estruturados em JSON. Falta ligar um vigia externo (abaixo). |
-| 13 | Backup | Scripts de backup/restauração testados. Falta agendar a rotina noturna na hospedagem. |
+## Publicar grátis: Vercel + Supabase (passo a passo)
 
-## Ligar de verdade — o que só o Pedro pode fazer
+### 1. Pedro cria o banco no Supabase (uma vez, ~5 min)
 
-1. **Conta no Asaas aprovada**, em nome de recebedor elegível (maior de idade ou
-   empresa). Sem isso, nenhuma cobrança real acontece. A chave de API entra
-   **só pela tela segura/cofre da hospedagem — nunca pelo chat**.
-2. **Hospedagem 24h** (ex.: Fly.io, Render, Railway ou VPS): publicar o
-   `Dockerfile`, com volume persistente para `/app/data` e as variáveis do
-   `.env.example` no cofre de segredos da plataforma.
-3. **Domínio** (opcional no começo, recomendado para confiança): comprar algo
-   como `lootloja.com.br` e apontar o DNS para a hospedagem (registro `A`/`CNAME`
-   conforme a plataforma pedir). A hospedagem emite o HTTPS (cadeado) — confira
-   se o certificado está ativo antes de divulgar o link.
-4. **Webhook no Asaas**: cadastrar `https://SEU-DOMINIO/webhooks/asaas` no painel
-   e colocar o mesmo token em `ASAAS_WEBHOOK_TOKEN`.
-5. **Provedor de e-mail** (ex.: Resend): criar conta, verificar o domínio e
-   preencher `RESEND_API_KEY` + `EMAIL_FROM`.
-6. **Monitoramento**: criar um monitor gratuito (ex.: UptimeRobot) apontando
-   para `https://SEU-DOMINIO/health`, com alerta no seu celular/e-mail.
-7. **Backup noturno**: agendar `npm run backup` todo dia (cron da hospedagem ou
-   do servidor), guardar cópia fora do servidor e testar a restauração de tempos
-   em tempos. Exemplo de cron: `0 3 * * * cd /app && node scripts/backup.js`
+1. Criar conta/projeto grátis em https://supabase.com, definindo uma senha
+   forte para o banco (guardar num lugar seguro — **nunca mandar no chat**).
+2. No projeto, abrir **SQL Editor > New query**, colar todo o `schema.sql`
+   deste repositório e clicar em **Run** (é idempotente; pode repetir).
+   Mesmo se pular esta etapa, o app cria as tabelas sozinho na primeira
+   requisição — colar o schema é a confirmação extra.
+3. Pegar a connection string em **Connect > Transaction pooler** (porta
+   **6543**, usuário `postgres.<ref-do-projeto>`). É essa a certa para
+   serverless; a conexão direta (5432) não deve ir para a Vercel.
 
-Ordem segura para o dinheiro: **sandbox do Asaas → testar assinatura e webhook →
-primeira cobrança real pequena com você mesmo → só então divulgar.**
+### 2. Configurar e publicar na Vercel
 
-Isso não exige abrir CNPJ/empresa agora; formalização é uma decisão separada,
-para tomar com calma se o negócio crescer. E nada aqui promete renda: os preços
-dos planos são hipótese até vendedores reais pagarem.
+1. Importar o repositório `pedroff0909-lang/lootloja-saas` na Vercel
+   (projeto novo, framework "Other", sem comando de build).
+   A página de vendas atual (`lootloja.vercel.app`) é outro projeto;
+   decidir se o app entra nela ou num endereço próprio.
+2. Em **Project Settings > Environment Variables**, cadastrar pela tela
+   segura (nunca pelo chat/código):
+   - `DATABASE_URL` = connection string do pooler (passo 1.3)
+   - `NODE_ENV` = `production`
+   - `APP_URL` = URL pública final (opcional; sem ela, usa a URL do deploy)
+   - Asaas/e-mail: deixar vazios por enquanto (mock/outbox).
+3. Deploy. Conferir `https://SEU-APP.vercel.app/health` — deve responder
+   `{"ok":true,"database":"postgres","paymentMode":"mock",...}`.
+4. Criar a primeira conta pela tela e cadastrar um produto de teste.
+
+### Limites dos planos grátis (conferir antes de divulgar; mudam com o tempo)
+
+- **Supabase Free:** banco de 500 MB, 2 projetos ativos, **sem backup
+  automático** e **projeto pausa após ~7 dias de pouca atividade** (dá para
+  retomar no painel; uso real diário evita a pausa). Exportar os dados de
+  tempos em tempos enquanto estiver no grátis.
+- **Vercel Hobby:** limites generosos de tráfego/funções para começar, mas
+  os termos são de **uso pessoal/não comercial**. Enquanto é validação sem
+  cobrança, ok; **quando começar a cobrar de verdade**, migrar para o
+  Vercel Pro (ou outro host) para ficar dentro dos termos.
+- Cold start: a primeira requisição após um tempo parado pode demorar
+  alguns segundos (função + banco acordando). Normal no grátis.
+
+## Voltar ao Render (plano B pago)
+
+O `render.yaml` e o `Dockerfile` continuam no repositório. No Render:
+**New > Blueprint**, escolher este repositório — sobe o servidor contínuo
+com disco persistente para o SQLite (~US$ 7/mês + US$ 0,25/mês do disco).
+Se preferir manter o Postgres do Supabase, basta definir `DATABASE_URL`
+também no Render e o app usa o mesmo banco. Atenção: trocar de banco não
+migra os dados sozinho — exportar/importar antes de virar a chave.
+
+## Ligar o dinheiro de verdade (depois)
+
+1. **Conta no Asaas aprovada**, em nome de recebedor elegível (maior de
+   idade ou empresa). A chave entra **só pela tela segura da Vercel —
+   nunca pelo chat**. Ordem segura: sandbox → testar assinatura/webhook →
+   primeira cobrança real pequena → divulgar.
+2. **Webhook no Asaas:** cadastrar `https://SEU-APP/webhooks/asaas` e o
+   mesmo token em `ASAAS_WEBHOOK_TOKEN`.
+3. **E-mail transacional** (ex.: Resend): `RESEND_API_KEY` + `EMAIL_FROM`
+   com domínio verificado. Sem isso, e-mails ficam na outbox do banco.
+4. **Domínio próprio** (opcional no começo) apontando para a Vercel.
+5. **Monitoramento:** monitor gratuito (ex.: UptimeRobot) em `/health`.
+   Também ajuda a manter o Supabase acordado, mas não substitui uso real.
+
+Isso não exige abrir CNPJ/empresa agora; formalização é uma decisão
+separada. E nada aqui promete renda: os preços dos planos são hipótese até
+vendedores reais pagarem.
 
 ## Estrutura
 
 ```
-src/server.js    servidor HTTP, API, webhook, regras de plano
-src/db.js        banco SQLite local + tabelas + planos
+api/index.js     entrypoint serverless da Vercel (exporta o handler)
+vercel.json      rewrites /api/*, /health, /webhooks/* -> função
+src/server.js    handler HTTP, API, webhook, regras de plano (listen só local)
+src/db.js        banco: Postgres (DATABASE_URL) ou SQLite local, mesma API
 src/auth.js      senha (scrypt), tokens, slug
 src/asaas.js     cliente Asaas (mock sem chave; sandbox/produção por env)
 src/email.js     templates + outbox (+ envio via Resend se configurado)
-public/          tela mínima (cadastro, login, produtos, planos)
-scripts/         backup.js e restore.js
-tests/test.js    teste de ponta a ponta (npm test)
-schema.sql       Postgres/Supabase de produção com RLS
-Dockerfile       imagem para hospedagem 24h
+public/          telas (cadastro, login, produtos, planos) — CDN na Vercel
+schema.sql       schema Postgres idempotente p/ colar no SQL Editor
+scripts/         backup/restauração do SQLite local (plano B/dev)
+tests/test.js    suíte de ponta a ponta (SQLite ou TEST_DATABASE_URL)
+Dockerfile       imagem do plano B (Render/VPS)
+render.yaml      blueprint do plano B no Render
 .env.example     variáveis (só placeholders — nenhum segredo real)
 ```

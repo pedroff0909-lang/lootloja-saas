@@ -1,8 +1,9 @@
-# LootLoja no Render — caminho de hospedagem que combina com o código atual.
-# O app é um servidor Node contínuo (src/server.js) com banco SQLite em arquivo
-# (data/lootloja.db). Por isso ele precisa de disco persistente montado em
-# /app/data. Na Vercel (serverless, filesystem temporário) esse banco seria
-# apagado — lá só faria sentido depois de migrar para Postgres/Supabase.
+# LootLoja no Render — PLANO B pago (~US$ 7,25/mês).
+# Decisão de 2026-12-12: começar grátis na Vercel + Postgres no Supabase
+# (ver README). Este blueprint fica guardado para quando fizer sentido
+# pagar por um servidor contínuo: sobe o app com disco persistente para o
+# SQLite em /app/data — ou, se DATABASE_URL for preenchida, usa o mesmo
+# Postgres do Supabase e o disco vira só reserva.
 #
 # Como usar: subir este projeto para o GitHub, criar conta no Render,
 # "New > Blueprint", escolher o repositório e confirmar. O Render lê este
@@ -27,6 +28,10 @@ services:
         value: production
       - key: DB_PATH
         value: /app/data/lootloja.db
+      # Opcional: preencher com a connection string do Supabase para usar
+      # Postgres também aqui; em branco, usa o SQLite do disco.
+      - key: DATABASE_URL
+        sync: false
       # Preencher depois do primeiro deploy com a URL pública do serviço
       # (ex.: https://lootloja.onrender.com) ou com o domínio próprio.
       - key: APP_URL

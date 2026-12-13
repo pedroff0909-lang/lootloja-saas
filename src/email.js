@@ -14,9 +14,9 @@ async function queueEmail(db, { storeId = null, to, template, data = {} }) {
   const make = TEMPLATES[template];
   if (!make) throw new Error(`template desconhecido: ${template}`);
   const { subject, body } = make(data);
-  const info = db.prepare(
-    'INSERT INTO email_outbox(store_id,to_email,template,subject,body,provider) VALUES (?,?,?,?,?,?)'
-  ).run(storeId, to, template, subject, body, process.env.RESEND_API_KEY ? 'resend' : 'mock');
+  const info = await db.run(
+    'INSERT INTO email_outbox(store_id,to_email,template,subject,body,provider) VALUES (?,?,?,?,?,?) RETURNING id',
+    storeId, to, template, subject, body, process.env.RESEND_API_KEY ? 'resend' : 'mock');
   const id = Number(info.lastInsertRowid);
   if (process.env.RESEND_API_KEY && process.env.EMAIL_FROM) {
     try {
@@ -26,9 +26,9 @@ async function queueEmail(db, { storeId = null, to, template, data = {} }) {
         body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [to], subject, text: body }),
       });
       if (!res.ok) throw new Error(`Resend HTTP ${res.status}`);
-      db.prepare("UPDATE email_outbox SET status='sent', sent_at=datetime('now') WHERE id=?").run(id);
+      await db.run('UPDATE email_outbox SET status=?, sent_at=? WHERE id=?', 'sent', new Date().toISOString(), id);
     } catch (err) {
-      db.prepare("UPDATE email_outbox SET status='failed', error=? WHERE id=?").run(String(err.message || err), id);
+      await db.run('UPDATE email_outbox SET status=?, error=? WHERE id=?', 'failed', String(err.message || err), id);
     }
   }
   return id;

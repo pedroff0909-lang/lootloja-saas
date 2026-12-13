@@ -1,174 +1,192 @@
--- LootLoja — schema Postgres/Supabase de produção (multi-tenant).
--- O dev local usa SQLite (src/db.js) com as mesmas tabelas.
--- Em produção: rode este arquivo no Postgres/Supabase, aponte o backend para ele
--- e mantenha TODA consulta filtrada por store_id (defesa em profundidade com RLS).
--- RLS abaixo usa a configuração de sessão app.store_id, definida pelo backend
--- após o login:  SELECT set_config('app.store_id', '<id da loja>', true);
--- Webhooks/jobs usam a role de serviço (service_role), que ignora RLS de propósito
--- e só escreve em payments/subscriptions/webhook_events.
+-- ============================================================================
+-- LootLoja — schema Postgres para o Supabase (plano grátis) ou Neon.
+--
+-- COMO APLICAR (Pedro, uma vez só, ~2 minutos):
+--   1. Crie o projeto grátis em https://supabase.com (guarde a senha do
+--      banco que você definir na criação — ela não vai para o chat).
+--   2. No painel do projeto, abra "SQL Editor" > "New query".
+--   3. Cole TODO este arquivo e clique em "Run". Pode rodar de novo sem
+--      medo: é idempotente (CREATE TABLE IF NOT EXISTS / ON CONFLICT).
+--   4. Pegue a connection string em "Connect" (botão no topo do painel) >
+--      "Transaction pooler" — é a que tem a porta 6543 e o usuário no
+--      formato postgres.<ref-do-projeto>. Essa é a certa para serverless
+--      (Vercel): o pooler concentra as conexões das instâncias.
+--      NÃO use a conexão direta (porta 5432) na Vercel.
+--   5. A connection string (com a senha) entra SÓ na tela segura de
+--      variáveis de ambiente da Vercel, como DATABASE_URL — nunca no
+--      código, nunca no chat, nunca no GitHub.
+--
+-- Observação: o app também cria estas tabelas sozinho na primeira
+-- requisição (src/db.js), então colar este arquivo é uma confirmação
+-- extra, não um ponto único de falha. O isolamento entre lojas é feito
+-- em toda consulta do backend com filtro por store_id; o RLS abaixo,
+-- sem políticas públicas, bloqueia acesso direto pelas chaves
+-- anon/authenticated da API pública do Supabase.
+-- ============================================================================
 
-create table if not exists users (
-  id bigint generated always as identity primary key,
-  name text not null,
-  email text not null unique,
-  password_hash text not null,
-  created_at timestamptz not null default now()
-);
-create table if not exists stores (
-  id bigint generated always as identity primary key,
-  owner_user_id bigint not null references users(id),
-  name text not null,
-  slug text not null unique,
-  created_at timestamptz not null default now()
-);
-create table if not exists memberships (
-  store_id bigint not null references stores(id) on delete cascade,
-  user_id bigint not null references users(id) on delete cascade,
-  role text not null default 'owner' check (role in ('owner','admin','staff')),
-  primary key (store_id, user_id)
-);
-create table if not exists sessions (
-  id bigint generated always as identity primary key,
-  user_id bigint not null references users(id) on delete cascade,
-  token_hash text not null unique,
-  expires_at timestamptz not null,
-  created_at timestamptz not null default now()
-);
-create table if not exists password_resets (
-  id bigint generated always as identity primary key,
-  user_id bigint not null references users(id) on delete cascade,
-  token_hash text not null unique,
-  expires_at timestamptz not null,
-  used_at timestamptz,
-  created_at timestamptz not null default now()
-);
-create table if not exists plans (
-  code text primary key,
-  name text not null,
-  price_cents integer not null,
-  max_products integer,
-  description text not null
-);
-insert into plans(code,name,price_cents,max_products,description) values
+CREATE TABLE IF NOT EXISTS users (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL,
+    email text NOT NULL UNIQUE,
+    password_hash text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS stores (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner_user_id bigint NOT NULL REFERENCES users(id),
+    name text NOT NULL,
+    slug text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS memberships (
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL DEFAULT 'owner' CHECK (role IN ('owner','admin','staff')),
+    PRIMARY KEY (store_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS password_resets (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS plans (
+    code text PRIMARY KEY,
+    name text NOT NULL,
+    price_cents integer NOT NULL,
+    max_products integer,
+    description text NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL UNIQUE REFERENCES stores(id) ON DELETE CASCADE,
+    plan_code text NOT NULL DEFAULT 'gratis' REFERENCES plans(code),
+    pending_plan_code text REFERENCES plans(code),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','past_due','canceled')),
+    provider text,
+    provider_customer_id text,
+    provider_subscription_id text,
+    current_period_end timestamptz,
+    grace_until timestamptz,
+    canceled_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS products (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    description text NOT NULL DEFAULT '',
+    price_cents integer NOT NULL CHECK (price_cents >= 0),
+    active boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_products_store ON products(store_id, active);
+  CREATE TABLE IF NOT EXISTS stock_codes (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    product_id bigint NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    code text NOT NULL,
+    status text NOT NULL DEFAULT 'available' CHECK (status IN ('available','delivered')),
+    delivered_order_id bigint,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_stock_codes_available
+    ON stock_codes(product_id, status) WHERE status = 'available';
+  CREATE TABLE IF NOT EXISTS customers (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    email text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (store_id, email)
+  );
+  CREATE TABLE IF NOT EXISTS orders (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    product_id bigint NOT NULL REFERENCES products(id),
+    customer_id bigint REFERENCES customers(id),
+    status text NOT NULL DEFAULT 'paid' CHECK (status IN ('pending','paid','delivered','canceled','refunded')),
+    total_cents integer NOT NULL,
+    delivered_code text,
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS payments (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    subscription_id bigint REFERENCES subscriptions(id),
+    provider text NOT NULL,
+    provider_payment_id text UNIQUE,
+    plan_code text REFERENCES plans(code),
+    amount_cents integer NOT NULL,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','overdue','canceled','refunded')),
+    invoice_url text,
+    pix_payload text,
+    due_date date,
+    paid_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE TABLE IF NOT EXISTS webhook_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    provider text NOT NULL,
+    event_id text NOT NULL,
+    event_type text NOT NULL,
+    payload_json jsonb NOT NULL,
+    processed_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (provider, event_id)
+  );
+  CREATE TABLE IF NOT EXISTS email_outbox (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint REFERENCES stores(id) ON DELETE SET NULL,
+    to_email text NOT NULL,
+    template text NOT NULL,
+    subject text NOT NULL,
+    body text NOT NULL,
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','failed')),
+    provider text NOT NULL DEFAULT 'mock',
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at timestamptz
+  );
+  CREATE TABLE IF NOT EXISTS audit_log (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint REFERENCES stores(id) ON DELETE SET NULL,
+    user_id bigint REFERENCES users(id) ON DELETE SET NULL,
+    action text NOT NULL,
+    details_json jsonb NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now()
+  );
+
+-- Planos (preços ainda como hipótese)
+INSERT INTO plans(code,name,price_cents,max_products,description) VALUES
   ('gratis','Grátis',0,5,'Até 5 produtos para começar'),
   ('pro','Pro',2990,100,'Até 100 produtos, entrega automática e relatórios'),
-  ('loja','Loja',5990,null,'Produtos ilimitados e recursos avançados')
-on conflict (code) do nothing;
+  ('loja','Loja',5990,NULL,'Produtos ilimitados e recursos avançados')
+ON CONFLICT (code) DO NOTHING;
 
-create table if not exists subscriptions (
-  id bigint generated always as identity primary key,
-  store_id bigint not null unique references stores(id) on delete cascade,
-  plan_code text not null default 'gratis' references plans(code),
-  pending_plan_code text references plans(code),
-  status text not null default 'active' check (status in ('active','pending','past_due','canceled')),
-  provider text,
-  provider_customer_id text,
-  provider_subscription_id text,
-  current_period_end timestamptz,
-  grace_until timestamptz,
-  canceled_at timestamptz,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create table if not exists products (
-  id bigint generated always as identity primary key,
-  store_id bigint not null references stores(id) on delete cascade,
-  name text not null,
-  description text not null default '',
-  price_cents integer not null check (price_cents >= 0),
-  active boolean not null default true,
-  created_at timestamptz not null default now()
-);
-create index if not exists idx_products_store on products(store_id, active);
-create table if not exists stock_codes (
-  id bigint generated always as identity primary key,
-  store_id bigint not null references stores(id) on delete cascade,
-  product_id bigint not null references products(id) on delete cascade,
-  code text not null,
-  status text not null default 'available' check (status in ('available','delivered')),
-  delivered_order_id bigint,
-  created_at timestamptz not null default now()
-);
-create table if not exists customers (
-  id bigint generated always as identity primary key,
-  store_id bigint not null references stores(id) on delete cascade,
-  name text not null,
-  email text not null,
-  created_at timestamptz not null default now(),
-  unique (store_id, email)
-);
-create table if not exists orders (
-  id bigint generated always as identity primary key,
-  store_id bigint not null references stores(id) on delete cascade,
-  product_id bigint not null references products(id),
-  customer_id bigint references customers(id),
-  status text not null default 'paid' check (status in ('pending','paid','delivered','canceled','refunded')),
-  total_cents integer not null,
-  delivered_code text,
-  created_at timestamptz not null default now()
-);
-create table if not exists payments (
-  id bigint generated always as identity primary key,
-  store_id bigint not null references stores(id) on delete cascade,
-  subscription_id bigint references subscriptions(id),
-  provider text not null,
-  provider_payment_id text unique,
-  plan_code text references plans(code),
-  amount_cents integer not null,
-  status text not null default 'pending' check (status in ('pending','confirmed','overdue','canceled','refunded')),
-  invoice_url text,
-  pix_payload text,
-  due_date date,
-  paid_at timestamptz,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create table if not exists webhook_events (
-  id bigint generated always as identity primary key,
-  provider text not null,
-  event_id text not null,
-  event_type text not null,
-  payload_json jsonb not null,
-  processed_at timestamptz not null default now(),
-  unique (provider, event_id)
-);
-create table if not exists email_outbox (
-  id bigint generated always as identity primary key,
-  store_id bigint references stores(id) on delete set null,
-  to_email text not null,
-  template text not null,
-  subject text not null,
-  body text not null,
-  status text not null default 'queued' check (status in ('queued','sent','failed')),
-  provider text not null default 'mock',
-  error text,
-  created_at timestamptz not null default now(),
-  sent_at timestamptz
-);
-create table if not exists audit_log (
-  id bigint generated always as identity primary key,
-  store_id bigint references stores(id) on delete set null,
-  user_id bigint references users(id) on delete set null,
-  action text not null,
-  details_json jsonb not null default '{}',
-  created_at timestamptz not null default now()
-);
-
--- Isolamento (RLS): cada loja só enxerga as próprias linhas.
-do $$
-declare t text;
-begin
-  foreach t in array array['products','stock_codes','customers','orders','payments','subscriptions']
-  loop
-    execute format('alter table %I enable row level security', t);
-    execute format('drop policy if exists %I on %I', t || '_isolamento', t);
-    execute format(
-      'create policy %I on %I using (store_id = nullif(current_setting(''app.store_id'', true), '''')::bigint)
-       with check (store_id = nullif(current_setting(''app.store_id'', true), '''')::bigint)',
-      t || '_isolamento', t);
-  end loop;
-end $$;
-alter table webhook_events enable row level security;
-alter table email_outbox enable row level security;
-alter table audit_log enable row level security;
--- Sem políticas públicas nessas três: só a role de serviço do backend acessa.
+-- RLS ligado em tudo, sem políticas públicas (ver cabeçalho).
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE stores ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE password_resets ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE plans ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE stock_codes ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;

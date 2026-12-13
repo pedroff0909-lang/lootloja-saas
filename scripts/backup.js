@@ -4,7 +4,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { DB_PATH } = require('../src/db');
+const { DB_PATH, DATABASE_URL } = require('../src/db');
+if (DATABASE_URL) {
+  console.error('DATABASE_URL definida: o banco é Postgres (Supabase/Neon). Backup/restauração de arquivo SQLite não se aplica — use o backup do provedor ou pg_dump/pg_restore com a connection string.');
+  process.exit(1);
+}
 
 const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
 const dest = process.argv[2] || path.join(__dirname, '..', 'backups', `lootloja-${stamp}.db`);

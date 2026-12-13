@@ -1,6 +1,8 @@
+# Plano B (Render/VPS): servidor contínuo. Na Vercel este arquivo não é usado.
 FROM node:24-alpine
 WORKDIR /app
-COPY package.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 COPY src ./src
 COPY public ./public
 COPY scripts ./scripts
