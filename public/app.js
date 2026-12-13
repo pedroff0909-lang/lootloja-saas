@@ -436,8 +436,8 @@ async function refresh() {
     $('#hello').textContent = `Olá, ${me.user.name} 👋`;
     $('#planInfo').textContent = `Plano ${me.subscription.planName} · ${me.subscription.status} — loja ${me.store.name}`;
     markCurrentPlan(me.subscription.planName);
-    $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste'
-      : me.paymentMode === 'pix-manual' ? '💚 Pagamento via Pix (liberação manual)' : `Pagamento: Asaas ${me.paymentMode}`;
+    $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Modo teste'
+      : me.paymentMode === 'pix-manual' ? '💚 Pix manual' : `Pagamento: Asaas ${me.paymentMode}`;
     $('#adminNav').hidden = !me.isAdmin;
     if (me.isAdmin) loadAdminRequests();
     loadMyRequests();
@@ -448,8 +448,8 @@ async function refresh() {
   } catch {
     $('#auth').hidden = false; $('#panel').hidden = true;
     const health = await api('/health').catch(() => null);
-    if (health) $('#mode').textContent = health.paymentMode === 'mock' ? '⚠️ Pagamento em modo teste'
-      : health.paymentMode === 'pix-manual' ? '💚 Pagamento via Pix (liberação manual)' : '';
+    if (health) $('#mode').textContent = health.paymentMode === 'mock' ? '⚠️ Modo teste'
+      : health.paymentMode === 'pix-manual' ? '💚 Pix manual' : '';
   }
 }
 $('#registerForm').addEventListener('submit', async (e) => { e.preventDefault();
