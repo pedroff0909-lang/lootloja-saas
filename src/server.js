@@ -19,16 +19,24 @@ const pix = require('./pix');
 const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 3000);
-const APP_URL = process.env.APP_URL
+// Domínio base FIXO para links enviados por e-mail (ex.: recuperação de
+// senha). NUNCA montar link com valor vindo do request (header Host,
+// X-Forwarded-Host etc.): um atacante forjaria o Host e o link do e-mail
+// apontaria para o domínio dele (host header attack). Em produção, defina
+// APP_URL com o domínio oficial; os fallbacks abaixo são só variáveis do
+// ambiente da Vercel/local, também fora do controle de quem faz o request.
+const APP_URL = (process.env.APP_URL
   || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : null)
   || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null)
-  || `http://localhost:${PORT}`;
+  || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const GRACE_DAYS = Number(process.env.PAST_DUE_GRACE_DAYS || 5);
 const db = getDb();
 
 const nowIso = () => new Date().toISOString();
 const daysFromNowIso = (days) => new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
-const hoursFromNowIso = (hours) => new Date(Date.now() + hours * 3600 * 1000).toISOString();
+const minutesFromNowIso = (minutes) => new Date(Date.now() + minutes * 60 * 1000).toISOString();
+// TTL curto do link de recuperação de senha.
+const PASSWORD_RESET_TTL_MINUTES = 15;
 
 function log(level, msg, extra = {}) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), level, msg, ...extra }));
@@ -280,8 +288,14 @@ async function handleApi(req, res, url) {
     const user = await db.get('SELECT * FROM users WHERE email=?', email);
     // Resposta sempre igual, para não revelar se o e-mail existe.
     if (user) {
-      const token = randomToken();
-      await db.run('INSERT INTO password_resets(user_id,token_hash,expires_at) VALUES (?,?,?)', user.id, tokenHash(token), hoursFromNowIso(1));
+      const token = randomToken(); // 32 bytes aleatórios (crypto.randomBytes)
+      await db.transaction(async (tx) => {
+        // Novo pedido invalida qualquer link anterior ainda válido.
+        await tx.run('UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL', nowIso(), user.id);
+        await tx.run('INSERT INTO password_resets(user_id,token_hash,expires_at) VALUES (?,?,?)',
+          user.id, tokenHash(token), minutesFromNowIso(PASSWORD_RESET_TTL_MINUTES));
+      });
+      // Link montado só com o domínio fixo (APP_URL), nunca com o Host do request.
       await queueEmail(db, { to: email, template: 'password_reset', data: { name: user.name, resetUrl: `${APP_URL}/?reset=${token}` } });
     }
     return sendJson(res, 200, { ok: true, message: 'Se o e-mail existir, enviamos o link de recuperação.' });
@@ -295,9 +309,21 @@ async function handleApi(req, res, url) {
     const passwordHash = hashPassword(password);
     await db.transaction(async (tx) => {
       await tx.run('UPDATE users SET password_hash=? WHERE id=?', passwordHash, row.user_id);
+      // Uso único: o token morre aqui e não funciona uma segunda vez.
       await tx.run('UPDATE password_resets SET used_at=? WHERE id=?', nowIso(), row.id);
       await tx.run('DELETE FROM sessions WHERE user_id=?', row.user_id);
     });
+    // Aviso ao dono da conta: se não foi ele, ele descobre na hora.
+    // Sem token nem senha no e-mail. Falha no aviso não desfaz a troca.
+    try {
+      const owner = await db.get('SELECT name, email FROM users WHERE id=?', row.user_id);
+      if (owner) {
+        const changedAt = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+        await queueEmail(db, { to: owner.email, template: 'password_changed', data: { name: owner.name, changedAt } });
+      }
+    } catch (err) {
+      log('error', 'password_changed_email_failed', { error: String(err.message || err) });
+    }
     return sendJson(res, 200, { ok: true, message: 'Senha alterada. Faça login novamente.' });
   }
 
@@ -645,7 +671,9 @@ async function handleApi(req, res, url) {
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript' };
 async function handler(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Base fixa só para parsear pathname/query da rota. Nada do request
+  // (Host, X-Forwarded-Host) entra aqui nem em link nenhum.
+  const url = new URL(req.url, 'http://lootloja.local');
   try {
     if (url.pathname.startsWith('/api/') || url.pathname === '/health' || url.pathname.startsWith('/webhooks/')) {
       return await handleApi(req, res, url);

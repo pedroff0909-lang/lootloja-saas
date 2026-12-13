@@ -82,7 +82,11 @@ de arquivo é testado no modo SQLite; no Postgres, backup é do provedor.
    segura (nunca pelo chat/código):
    - `DATABASE_URL` = connection string do pooler (passo 1.3)
    - `NODE_ENV` = `production`
-   - `APP_URL` = URL pública final (opcional; sem ela, usa a URL do deploy)
+   - `APP_URL` = domínio fixo oficial (ex.: `https://lootloja-app.vercel.app`),
+     **obrigatória em produção**: é a base dos links enviados por e-mail
+     (recuperação de senha). O app nunca usa o header `Host` do request
+     para montar link — isso seria brecha de host header attack. Sem ela,
+     o fallback é a URL do deploy (só preview/dev).
    - Pix manual (opcional): `PIX_KEY`, `PIX_RECEIVER_NAME`,
      `PIX_RECEIVER_CITY` e `ADMIN_EMAILS` (e-mail de quem aprova).
    - Asaas/e-mail: deixar vazios por enquanto (mock/outbox).

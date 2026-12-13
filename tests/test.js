@@ -10,6 +10,8 @@
 // Postgres é pelo provedor/pg_dump). ATENÇÃO: use um banco descartável —
 // a suíte cria usuários/lojas de teste nele.
 const assert = require('node:assert');
+const crypto = require('node:crypto');
+const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -36,6 +38,44 @@ function client(baseUrl = base) {
   };
 }
 const post = (body) => ({ method: 'POST', body: JSON.stringify(body) });
+// Domínio fixo configurado no servidor de teste (com barra no final de
+// propósito: o app precisa normalizar e não gerar link com barra dupla).
+const APP_URL_TESTE = 'https://lootloja-teste.example.com';
+// POST cru, para conseguir forjar headers que o fetch não deixa (Host).
+function rawPost(pathname, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const req = http.request({
+      host: '127.0.0.1', port, path: pathname, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...headers },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }));
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+// Lê expires_at do token direto no banco (SQLite local ou Postgres de teste).
+async function resetExpiresAt(token) {
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  if (process.env.TEST_DATABASE_URL) {
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      const r = await client.query('SELECT expires_at FROM password_resets WHERE token_hash=$1', [hash]);
+      return r.rows[0] && r.rows[0].expires_at;
+    } finally { await client.end(); }
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = sqlite.prepare('SELECT expires_at FROM password_resets WHERE token_hash=?').get(hash);
+    return row && row.expires_at;
+  } finally { sqlite.close(); }
+}
 // Sufixo único por execução: permite rodar a suíte de novo no mesmo Postgres
 // de teste sem colidir com os usuários da execução anterior.
 const run = Date.now().toString(36);
@@ -44,7 +84,7 @@ const ANA = `ana-${run}@teste.com`; const BETO = `beto-${run}@teste.com`; const 
 async function main() {
   const testDatabaseUrl = process.env.TEST_DATABASE_URL || '';
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste' },
+    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste', APP_URL: `${APP_URL_TESTE}/` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -195,23 +235,63 @@ async function main() {
     r = await anon('/api/auth/login', post({ email: ANA, password: 'senha12345' }));
     assert.strictEqual(r.status, 200); ok('login recusa senha errada e aceita a certa');
 
+    // Host header attack: pedido com Host/X-Forwarded-Host forjados NÃO pode
+    // mudar o domínio do link enviado por e-mail (vale o APP_URL fixo).
+    const antesDoReset = Date.now();
+    r = await rawPost('/api/auth/forgot-password', { email: ANA },
+      { Host: 'dominio-do-atacante.example.com', 'X-Forwarded-Host': 'dominio-do-atacante.example.com' });
+    assert.strictEqual(r.status, 200);
+    r = await a('/api/dev/outbox');
+    let resetEmail = r.data.emails.find((e) => e.template === 'password_reset' && e.to_email === ANA);
+    assert.ok(resetEmail, 'e-mail de recuperação na outbox');
+    assert.ok(resetEmail.body.includes(`${APP_URL_TESTE}/?reset=`),
+      'link usa o domínio fixo do APP_URL (sem barra dupla)');
+    assert.ok(!resetEmail.body.includes('dominio-do-atacante'),
+      'link NÃO contém o Host forjado');
+    assert.ok(resetEmail.body.includes('15 minutos'), 'e-mail avisa o TTL de 15 minutos');
+    const tokenAntigo = resetEmail.body.match(/reset=([A-Za-z0-9_-]+)/)[1];
+    assert.ok(tokenAntigo.length >= 43, 'token de 32 bytes aleatórios (base64url)');
+    ok('link de reset usa APP_URL fixo mesmo com Host forjado');
+
+    // TTL curto: expires_at a ~15 minutos da criação.
+    const expiresAt = new Date(await resetExpiresAt(tokenAntigo)).getTime();
+    const ttlMin = (expiresAt - antesDoReset) / 60000;
+    assert.ok(ttlMin > 13 && ttlMin < 16, `TTL do token ~15 min (foi ${ttlMin.toFixed(1)})`);
+    ok('token de reset expira em ~15 minutos');
+
+    // Novo pedido invalida o token anterior.
     r = await anon('/api/auth/forgot-password', post({ email: ANA }));
     assert.strictEqual(r.status, 200);
     r = await a('/api/dev/outbox');
-    const resetEmail = r.data.emails.find((e) => e.template === 'password_reset');
-    assert.ok(resetEmail, 'e-mail de recuperação na outbox');
+    resetEmail = r.data.emails.find((e) => e.template === 'password_reset' && e.to_email === ANA);
     const token = resetEmail.body.match(/reset=([A-Za-z0-9_-]+)/)[1];
+    assert.notStrictEqual(token, tokenAntigo, 'cada pedido gera token novo');
+    r = await anon('/api/auth/reset-password', post({ token: tokenAntigo, password: 'senhaDoAtacante1' }));
+    assert.strictEqual(r.status, 400, 'token anterior foi invalidado pelo novo pedido');
+    ok('novo pedido de reset invalida o token anterior');
+
     r = await anon('/api/auth/reset-password', post({ token, password: 'novaSenha123' }));
     assert.strictEqual(r.status, 200);
+    // Uso único: o mesmo token não funciona segunda vez.
+    r = await anon('/api/auth/reset-password', post({ token, password: 'outraSenha123' }));
+    assert.strictEqual(r.status, 400, 'token usado não funciona de novo');
+    ok('token de reset é de uso único');
+
     r = await anon('/api/auth/login', post({ email: ANA, password: 'novaSenha123' }));
     assert.strictEqual(r.status, 200);
     // Sessões antigas foram invalidadas na troca de senha; reloga para conferir a outbox.
     await a('/api/auth/login', post({ email: ANA, password: 'novaSenha123' }));
-    const templates = new Set((await a('/api/dev/outbox')).data.emails.map((e) => e.template));
-    for (const t of ['welcome', 'charge_created', 'payment_confirmed', 'password_reset']) {
+    const outbox = (await a('/api/dev/outbox')).data.emails;
+    const templates = new Set(outbox.map((e) => e.template));
+    for (const t of ['welcome', 'charge_created', 'payment_confirmed', 'password_reset', 'password_changed']) {
       assert.ok(templates.has(t), `template ${t} na outbox`);
     }
-    ok('recuperação de senha gera e-mail na outbox e troca a senha');
+    // Aviso pós-troca para o dono, sem vazar token nem senha.
+    const aviso = outbox.find((e) => e.template === 'password_changed' && e.to_email === ANA);
+    assert.ok(aviso, 'e-mail password_changed para o dono da conta');
+    assert.ok(!aviso.body.includes(token) && !aviso.body.includes('novaSenha123'),
+      'aviso não vaza token nem senha');
+    ok('recuperação troca a senha e avisa o dono por e-mail');
 
     // Backup -> restauração em cópia -> conferir dados (só SQLite; no
     // Postgres o backup é do provedor — Supabase/pg_dump).
@@ -242,7 +322,7 @@ async function main() {
     const pixServer = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
       env: { ...process.env, PORT: String(pixPort), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl,
         NODE_ENV: 'test', ASAAS_API_KEY: '', PIX_KEY: 'chave-pix-ficticia@teste.com',
-        PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN },
+        PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN, APP_URL: APP_URL_TESTE },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     try {
