@@ -25,6 +25,18 @@
     {
       "source": "/chat/(.*)",
       "destination": "/api/index.js"
+    },
+    {
+      "source": "/privacidade",
+      "destination": "/api/index.js"
+    },
+    {
+      "source": "/termos",
+      "destination": "/api/index.js"
+    },
+    {
+      "source": "/reembolso",
+      "destination": "/api/index.js"
     }
   ],
   "functions": {

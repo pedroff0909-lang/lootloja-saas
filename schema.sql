@@ -29,8 +29,14 @@ CREATE TABLE IF NOT EXISTS users (
     name text NOT NULL,
     email text NOT NULL UNIQUE,
     password_hash text NOT NULL,
+    terms_version text,
+    terms_accepted_at timestamptz,
+    deleted_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version text;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at timestamptz;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
   CREATE TABLE IF NOT EXISTS stores (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     owner_user_id bigint NOT NULL REFERENCES users(id),
@@ -49,8 +55,10 @@ CREATE TABLE IF NOT EXISTS users (
     payout_pix_key text,
     payout_pix_receiver_name text,
     payout_pix_receiver_city text,
+    deleted_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;

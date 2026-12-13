@@ -68,7 +68,7 @@
         <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
       </label>
       <label>WhatsApp (opcional)
-        <input name="whatsapp" inputmode="tel" placeholder="(34) 99999-9999" autocomplete="tel">
+        <input name="whatsapp" inputmode="tel" placeholder="(11) 99999-9999" autocomplete="tel">
       </label>
       <label class="hp-field" aria-hidden="true">Site
         <input name="website" tabindex="-1" autocomplete="off">
@@ -77,7 +77,7 @@
         <button class="btn-primary" id="checkoutSubmit">Comprar via Pix</button>
         <button type="button" class="btn-ghost" id="checkoutCancel">Voltar</button>
       </div>
-      <p class="form-hint">Sem cadastro. O pagamento vai direto para a chave Pix da loja; a liberação acontece quando a loja confirmar que o Pix caiu.</p>
+      <p class="form-hint">Sem cadastro. Nome e e-mail são usados para registrar o pedido e entregar o código; WhatsApp é opcional. Ao comprar, você concorda com os <a href="/termos" target="_blank" rel="noopener">Termos</a>, a <a href="/privacidade" target="_blank" rel="noopener">Privacidade</a> e a <a href="/reembolso" target="_blank" rel="noopener">Política de Reembolso</a>.</p>
     </form>
     <div id="orderPixBox" class="ph-no-capture"></div>
   </section>
@@ -96,6 +96,7 @@
       <label class="hp-field" aria-hidden="true">Site
         <input name="website" tabindex="-1" autocomplete="off">
       </label>
+      <p class="form-hint">Nome e mensagem são compartilhados com esta loja para responder você. Não envie senha, documento ou código.</p>
       <button class="btn-primary" id="chatOpenSubmit">Enviar mensagem</button>
     </form>
     <div id="chatOpened" hidden></div>
@@ -103,6 +104,7 @@
 
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
+<script src="/consent.js"></script>
 <script src="/analytics.js"></script>
 <script src="/chat-ui.js"></script>
 <script src="/store.js"></script>

@@ -113,7 +113,7 @@ async function currentUser(req) {
     FROM sessions se JOIN users u ON u.id = se.user_id
     JOIN memberships m ON m.user_id = u.id
     JOIN stores s ON s.id = m.store_id
-    WHERE se.token_hash = ? AND se.expires_at > ?
+    WHERE se.token_hash = ? AND se.expires_at > ? AND u.deleted_at IS NULL AND s.deleted_at IS NULL
     ORDER BY s.id LIMIT 1`, tokenHash(token), nowIso());
   return row || null;
 }
@@ -382,6 +382,17 @@ function supportConfig() {
   return {
     whatsapp: whatsappDigits.length >= 10 && whatsappDigits.length <= 15 ? whatsappDigits : null,
     email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : null,
+  };
+}
+const LEGAL_VERSION = '2026-12-13';
+function legalConfig() {
+  const support = supportConfig();
+  const contact = String(process.env.PRIVACY_CONTACT_EMAIL || '').trim().toLowerCase();
+  return {
+    version: LEGAL_VERSION,
+    operatorName: String(process.env.LEGAL_OPERATOR_NAME || '').trim().slice(0, 160) || null,
+    operatorId: String(process.env.LEGAL_OPERATOR_ID || '').trim().slice(0, 80) || null,
+    contactEmail: EMAIL_RE.test(contact) ? contact : (support.email || 'lootloja.oficial@gmail.com'),
   };
 }
 // Datas do SQLite podem vir 'YYYY-MM-DD HH:MM:SS' (UTC); do Postgres, Date.
@@ -810,7 +821,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/public-config' && method === 'GET') {
     // Só configuração pública do navegador (chave pública do PostHog).
     // Sem POSTHOG_KEY, analytics é null e nenhum script externo é injetado.
-    return sendJson(res, 200, { ok: true, analytics: posthogConfig() },
+    return sendJson(res, 200, { ok: true, analytics: posthogConfig(), legal: legalConfig() },
       { 'Cache-Control': 'no-store' });
   }
 
@@ -829,16 +840,19 @@ async function handleApi(req, res, url) {
     if (name.length < 2) return fail(res, 400, 'Informe seu nome.');
     if (!EMAIL_RE.test(email)) return fail(res, 400, 'E-mail inválido.');
     if (password.length < 8 || password.length > 128) return fail(res, 400, 'A senha precisa ter de 8 a 128 caracteres.');
+    if (b.acceptedTerms !== true && b.acceptedTerms !== 'true' && b.acceptedTerms !== 'on') {
+      return fail(res, 400, 'Para criar a conta, aceite os Termos de Uso e a Política de Privacidade.');
+    }
     if (await db.get('SELECT id FROM users WHERE email=?', email)) return fail(res, 409, 'Já existe uma conta com esse e-mail.');
     let slug = slugify(storeName); let n = 1;
-    while (await db.get('SELECT id FROM stores WHERE slug=?', slug)) slug = `${slugify(storeName)}-${++n}`;
+    while (await db.get('SELECT id FROM stores WHERE slug=? AND deleted_at IS NULL', slug)) slug = `${slugify(storeName)}-${++n}`;
     let storeCode = generateStoreCode();
     while (await db.get('SELECT id FROM stores WHERE code=?', storeCode)) storeCode = generateStoreCode();
     const passwordHash = hashPassword(password);
     let result;
     try {
       result = await db.transaction(async (tx) => {
-        const user = await tx.run('INSERT INTO users(name,email,password_hash) VALUES (?,?,?) RETURNING id', name, email, passwordHash);
+        const user = await tx.run('INSERT INTO users(name,email,password_hash,terms_version,terms_accepted_at) VALUES (?,?,?,?,?) RETURNING id', name, email, passwordHash, LEGAL_VERSION, nowIso());
         const userId = Number(user.lastInsertRowid);
         const store = await tx.run('INSERT INTO stores(owner_user_id,name,slug,code) VALUES (?,?,?,?) RETURNING id', userId, storeName, slug, storeCode);
         const storeId = Number(store.lastInsertRowid);
@@ -853,7 +867,7 @@ async function handleApi(req, res, url) {
     }
     const { userId, storeId } = result;
     await queueEmail(db, { storeId, to: email, template: 'welcome', data: { name, storeName } });
-    await audit(storeId, userId, 'register', { email });
+    await audit(storeId, userId, 'register', { termsVersion: LEGAL_VERSION });
     const token = randomToken();
     await db.run('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (?,?,?)', userId, tokenHash(token), daysFromNowIso(30));
     return sendJson(res, 201, { ok: true, user: { id: userId, name, email },
@@ -869,7 +883,7 @@ async function handleApi(req, res, url) {
       || await dbRateLimited(`login-ip:${ip}`, 60, 10)) {
       return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
     }
-    const user = await db.get('SELECT * FROM users WHERE email=?', email);
+    const user = await db.get('SELECT * FROM users WHERE email=? AND deleted_at IS NULL', email);
     // Hash fictício quando o e-mail não existe: o tempo de resposta fica
     // parecido e não entrega se a conta existe.
     const stored = user ? user.password_hash : DUMMY_PASSWORD_HASH;
@@ -938,7 +952,7 @@ async function handleApi(req, res, url) {
   // ---------- Loja pública (sem login) ----------
   const publicStoreMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)$/);
   if (publicStoreMatch && method === 'GET') {
-    const store = await db.get('SELECT * FROM stores WHERE slug=?', publicStoreMatch[1]);
+    const store = await db.get('SELECT * FROM stores WHERE slug=? AND deleted_at IS NULL', publicStoreMatch[1]);
     if (!store) return fail(res, 404, 'Loja não encontrada.');
     const products = await db.all(`SELECT pr.*,
         (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
@@ -977,7 +991,7 @@ async function handleApi(req, res, url) {
   }
   const publicOrderCreateMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)\/orders$/);
   if (publicOrderCreateMatch && method === 'POST') {
-    const store = await db.get('SELECT * FROM stores WHERE slug=?', publicOrderCreateMatch[1]);
+    const store = await db.get('SELECT * FROM stores WHERE slug=? AND deleted_at IS NULL', publicOrderCreateMatch[1]);
     if (!store) return fail(res, 404, 'Loja não encontrada.');
     const protectedOrder = protectedEnabled(store);
     if (protectedOrder && !protectedAvailable(store)) {
@@ -1610,6 +1624,74 @@ async function handleApi(req, res, url) {
     } catch (err) { log('error', 'password_changed_email_failed', { error: String(err.message || err) }); }
     return sendJson(res, 200, { ok: true,
       message: 'Senha trocada! As outras sessões foram desconectadas. 🔒' });
+  }
+
+
+  // Exclusão LGPD pelo vendedor: anonimiza pessoa/loja e preserva só o
+  // mínimo financeiro/auditoria. Compra protegida pendente bloqueia para
+  // não sumir com dinheiro de comprador/vendedor no meio do caminho.
+  if (p === '/api/auth/delete-account' && method === 'POST') {
+    const b = await readBody(req);
+    if (await dbRateLimited(`delete-account:${user.id}:${clientIp(req)}`, 10, 60)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    }
+    if (String(b.confirmation || '').trim().toUpperCase() !== 'EXCLUIR') {
+      return fail(res, 400, 'Digite EXCLUIR para confirmar a exclusão.');
+    }
+    const account = await db.get('SELECT email,password_hash FROM users WHERE id=? AND deleted_at IS NULL', user.id);
+    if (!account || !verifyPassword(String(b.password || '').slice(0, 128), account.password_hash)) {
+      return fail(res, 401, 'Senha incorreta.');
+    }
+    const pendingProtected = await db.get(`SELECT COUNT(*) AS c FROM orders
+      WHERE store_id=? AND payment_mode='protected'
+        AND protected_status IN ('awaiting_platform_confirmation','delivered_awaiting_confirmation','disputed','release_ready')`, user.store_id);
+    if (Number(pendingProtected.c) > 0) {
+      return fail(res, 409, 'Há compra protegida aguardando confirmação, disputa ou repasse. Resolva antes de excluir ou fale com o suporte.');
+    }
+    const now = nowIso();
+    const deletedEmail = `deleted-${user.id}-${crypto.randomBytes(6).toString('hex')}@invalid.local`;
+    const deletedSlug = `loja-encerrada-${user.store_id}-${crypto.randomBytes(4).toString('hex')}`;
+    await db.transaction(async (tx) => {
+      await tx.run(`UPDATE orders SET status='canceled', canceled_at=?, updated_at=?,
+        pix_payload=NULL, dispute_refund_pix_key=NULL
+        WHERE store_id=? AND status='pending'`, now, now, user.store_id);
+      await tx.run(`UPDATE orders SET pix_payload=NULL, payout_pix_key=NULL,
+        payout_pix_receiver_name=NULL, payout_pix_receiver_city=NULL,
+        dispute_refund_pix_key=NULL WHERE store_id=?`, user.store_id);
+      await tx.run('DELETE FROM stock_codes WHERE store_id=? AND status=?', user.store_id, 'available');
+      await tx.run(`UPDATE products SET name='Produto removido', description='', category='',
+        image_data=NULL, image_url=NULL, active=FALSE WHERE store_id=?`, user.store_id);
+      const customers = await tx.all('SELECT id FROM customers WHERE store_id=?', user.store_id);
+      for (const c of customers) {
+        await tx.run("UPDATE customers SET name='Cliente anonimizado', email=?, whatsapp=NULL WHERE id=?",
+          `anon-${c.id}@invalid.local`, c.id);
+      }
+      await tx.run("UPDATE chat_conversations SET buyer_name='Comprador anonimizado', status='blocked' WHERE store_id=?", user.store_id);
+      await tx.run(`DELETE FROM chat_messages WHERE conversation_id IN
+        (SELECT id FROM chat_conversations WHERE store_id=?)`, user.store_id);
+      await tx.run("UPDATE chat_reports SET reason='[removido na exclusão da conta]' WHERE store_id=?", user.store_id);
+      await tx.run('DELETE FROM email_outbox WHERE store_id=? OR to_email=?', user.store_id, account.email);
+      await tx.run(`UPDATE stores SET name='Loja encerrada', slug=?, code=NULL, pix_key=NULL,
+        pix_receiver_name=NULL, pix_receiver_city=NULL, logo_data=NULL, logo_url=NULL,
+        description='', verification_status='none', protected_enabled=FALSE,
+        payout_pix_key=NULL, payout_pix_receiver_name=NULL, payout_pix_receiver_city=NULL,
+        deleted_at=? WHERE id=?`, deletedSlug, now, user.store_id);
+      await tx.run(`UPDATE subscriptions SET plan_code='gratis', pending_plan_code=NULL,
+        status='canceled', provider=NULL, provider_customer_id=NULL,
+        provider_subscription_id=NULL, canceled_at=?, updated_at=? WHERE store_id=?`, now, now, user.store_id);
+      await tx.run('DELETE FROM sessions WHERE user_id=?', user.id);
+      await tx.run('DELETE FROM password_resets WHERE user_id=?', user.id);
+      await tx.run('DELETE FROM memberships WHERE user_id=?', user.id);
+      await tx.run(`UPDATE plan_activations SET activated_by_email=NULL
+        WHERE activated_by_user_id=?`, user.id);
+      await tx.run(`UPDATE users SET name='Usuário excluído', email=?, password_hash=?,
+        deleted_at=? WHERE id=?`, deletedEmail, hashPassword(crypto.randomBytes(24).toString('hex')), now, user.id);
+      await tx.run('INSERT INTO audit_log(store_id,user_id,action,details_json) VALUES (?,?,?,?)',
+        user.store_id, null, 'account_deleted_anonymized', JSON.stringify({ legalVersion: LEGAL_VERSION }));
+    });
+    return sendJson(res, 200, { ok: true,
+      message: 'Conta e loja excluídas. Dados pessoais foram apagados ou anonimizados.' },
+      { 'Set-Cookie': sessionCookie('', 0) });
   }
 
   // Suporte: contato configurável por env + FAQ curta.
@@ -2618,13 +2700,18 @@ async function handler(req, res) {
     // Loja pública e página do pedido: servidas pela função (na Vercel,
     // rewrites mandam /loja/* e /pedido/* para cá). Slug/token inexistente
     // responde 404 de verdade, com página amigável.
+    if (['/privacidade', '/termos', '/reembolso'].includes(url.pathname.replace(/\/$/, ''))) {
+      const full = path.join(__dirname, '..', 'public', 'legal.html');
+      res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+      return res.end(fs.readFileSync(full));
+    }
     const storePageMatch = url.pathname.match(/^\/loja\/([a-z0-9-]+)\/?$/);
     const orderPageMatch = url.pathname.match(/^\/pedido\/([A-Za-z0-9_-]+)\/?$/);
     const chatPageMatch = url.pathname.match(/^\/chat\/([A-Za-z0-9_-]+)\/?$/);
     if (storePageMatch || orderPageMatch || chatPageMatch) {
       let found = false;
       if (storePageMatch) {
-        found = Boolean(await db.get('SELECT id FROM stores WHERE slug=?', storePageMatch[1]));
+        found = Boolean(await db.get('SELECT id FROM stores WHERE slug=? AND deleted_at IS NULL', storePageMatch[1]));
       } else if (orderPageMatch) {
         found = Boolean(await db.get('SELECT id FROM orders WHERE access_token_hash=?',
           tokenHash(orderPageMatch[1])));
@@ -2640,7 +2727,7 @@ async function handler(req, res) {
     // Estáticos: na Vercel quem serve é a CDN (public/); este caminho é o
     // do servidor local/Render.
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js', 'chat.js', 'chat-ui.js'].includes(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end('Não encontrado'); }
+    if (!['index.html', 'legal.html', 'styles.css', 'consent.js', 'analytics.js', 'legal.js', 'app.js', 'store.js', 'order.js', 'chat.js', 'chat-ui.js'].includes(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end('Não encontrado'); }
     const full = path.join(__dirname, '..', 'public', file);
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)], ...SECURITY_HEADERS });
     return res.end(fs.readFileSync(full));

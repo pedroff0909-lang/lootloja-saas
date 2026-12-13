@@ -494,3 +494,32 @@ Dockerfile       imagem do plano B (Render/VPS)
 render.yaml      blueprint do plano B no Render
 .env.example     variáveis (só placeholders — nenhum segredo real)
 ```
+
+## Legal, privacidade e acessibilidade (checklist pré-lançamento)
+
+- Páginas públicas `/privacidade`, `/termos` e `/reembolso`, linkadas no
+  rodapé de app, loja, pedido, chat e 404, e no aceite do cadastro/checkout.
+  Textos descrevem a operação atual: Pix manual, compra protegida manual com
+  comissão de 10%, disputa/reembolso, responsabilidades do vendedor e direitos
+  de imagem/marca. Sem CNPJ inventado: `LEGAL_OPERATOR_NAME` e
+  `LEGAL_OPERATOR_ID` só devem ser preenchidos após formalização confirmada;
+  `PRIVACY_CONTACT_EMAIL` define o canal LGPD (fallback: suporte/e-mail oficial).
+- Consentimento: PostHog (equivalente ao Google Analytics neste projeto) só
+  busca configuração e carrega após aceite explícito no banner. Recusar não
+  bloqueia o site; a escolha pode ser mudada em “Privacidade e cookies” no
+  rodapé, e revogar desliga captura/gravação e limpa chaves locais do PostHog.
+  Cookie de sessão é essencial e explicado separadamente.
+- Formulários com finalidade curta, coleta mínima e aceite de Termos/Privacidade
+  no cadastro registrado com versão (`2026-12-13`) e data em `users`.
+- Exclusão LGPD em Conta → Segurança, com senha + confirmação digitada:
+  loja sai do ar, pessoa/loja/clientes/chat são anonimizados ou apagados e só
+  registros financeiros/auditoria mínimos permanecem. Compra protegida pendente
+  bloqueia a exclusão até resolver repasse/disputa. Comprador solicita pelo
+  canal de contato das páginas legais.
+- Acessibilidade: `lang="pt-BR"`, skip link, alt em imagens/QR, labels e
+  aria-labels, foco visível, abas navegáveis por setas/Home/End, contraste
+  reforçado nos textos secundários, botões com nomes claros e alvos de toque
+  de pelo menos 44px nos controles principais.
+- Promessas/depoimentos: landing e planos só anunciam recursos existentes;
+  não há depoimento publicado sem ser real e autorizado. Vendedor deve usar
+  apenas imagens/marcas que tem direito de publicar.

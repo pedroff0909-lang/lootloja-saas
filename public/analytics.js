@@ -18,7 +18,8 @@
  */
 (function () {
   var queue = [];
-  var state = 'loading'; // loading | ready | disabled
+  var state = 'waiting-consent'; // waiting-consent | loading | ready | disabled
+  var started = false;
   var identifiedId = null;
 
   function doNotTrack() {
@@ -117,7 +118,7 @@
   }
 
   function enqueue(item) {
-    if (state === 'disabled') return;
+    if (state === 'disabled' || state === 'waiting-consent') { if (state === 'waiting-consent') queue.push(item); return; }
     queue.push(item);
     if (state === 'ready') flushQueue();
   }
@@ -144,8 +145,36 @@
     },
   };
 
+  function consentAccepted() {
+    try { return window.localStorage.getItem('lootloja_analytics_consent_v1') === 'accepted'; }
+    catch (e) { return false; }
+  }
+  function disableAnalytics() {
+    state = 'disabled';
+    queue = [];
+    try {
+      if (window.posthog && window.posthog.opt_out_capturing) window.posthog.opt_out_capturing();
+      if (window.posthog && window.posthog.stopSessionRecording) window.posthog.stopSessionRecording();
+      if (window.posthog && window.posthog.reset) window.posthog.reset();
+    } catch (e) { /* revogação nunca quebra o app */ }
+    try {
+      Object.keys(window.localStorage || {}).forEach(function (key) {
+        if (/^ph_|posthog/i.test(key)) window.localStorage.removeItem(key);
+      });
+    } catch (e) { /* storage indisponível */ }
+  }
+  window.addEventListener('lootloja-consent-changed', function (event) {
+    var value = event && event.detail && event.detail.value;
+    if (value === 'accepted') startAnalytics();
+    else disableAnalytics();
+  });
   if (doNotTrack()) { state = 'disabled'; queue = []; return; }
-
+  if (!consentAccepted()) return; // banner do consent.js decide; nada é buscado/carregado antes
+  startAnalytics();
+  function startAnalytics() {
+  if (started || doNotTrack()) return;
+  started = true;
+  state = 'loading';
   fetch('/api/public-config', { credentials: 'same-origin', cache: 'no-store' })
     .then(function (res) { return res.ok ? res.json() : null; })
     .then(function (data) {
@@ -250,4 +279,5 @@
       state = 'disabled';
       queue = [];
     });
+  }
 })();

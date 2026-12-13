@@ -407,8 +407,16 @@ function showAdminTab(name) {
   if (name === 'reports') loadAdminChatReports();
   if (name === 'protected') loadAdminProtected();
 }
-$$('[data-admin-tab]').forEach((tab) =>
-  tab.addEventListener('click', () => showAdminTab(tab.dataset.adminTab)));
+$$('[data-admin-tab]').forEach((tab, i, tabs) => {
+  tab.addEventListener('click', () => showAdminTab(tab.dataset.adminTab));
+  tab.addEventListener('keydown', (e) => {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    showAdminTab(next.dataset.adminTab); next.focus();
+  });
+});
 
 let adminStoresCache = [];
 let adminSearchQuery = '';
@@ -663,8 +671,16 @@ function showAccountTab(name) {
   if (name === 'verification') loadVerification();
   if (name === 'support') loadSupport();
 }
-$$('[data-account-tab]').forEach((tab) =>
-  tab.addEventListener('click', () => showAccountTab(tab.dataset.accountTab)));
+$$('[data-account-tab]').forEach((tab, i, tabs) => {
+  tab.addEventListener('click', () => showAccountTab(tab.dataset.accountTab));
+  tab.addEventListener('keydown', (e) => {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    showAccountTab(next.dataset.accountTab); next.focus();
+  });
+});
 
 let currentLogoData = null;
 let logoRemoved = false;
@@ -755,6 +771,16 @@ async function loadVerification() {
   } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
 }
 
+$('#deleteAccountForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!confirm('Excluir sua conta e loja? A loja sairá do ar e esta ação não pode ser desfeita.')) return;
+  try {
+    const d = await api('/api/auth/delete-account', { method: 'POST', body: JSON.stringify(formData(e.target)) });
+    analytics.reset();
+    msg(d.message);
+    setTimeout(() => location.reload(), 900);
+  } catch (err) { msg(err.message, 'error'); }
+});
 $('#changePasswordForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
@@ -1177,7 +1203,7 @@ $('#registerForm').addEventListener('focusin', markSignupStarted);
 $('#registerForm').addEventListener('submit', async (e) => { e.preventDefault();
   markSignupStarted();
   try {
-    const d = await api('/api/auth/register', { method: 'POST', body: JSON.stringify(formData(e.target)) });
+    const d = await api('/api/auth/register', { method: 'POST', body: JSON.stringify({ ...formData(e.target), acceptedTerms: e.target.acceptedTerms.checked }) });
     analytics.identify(d.user.id, d.store.id);
     analytics.capture('signup_completed', { store_id: d.store.id, plan: 'gratis' });
     msg('Conta criada! Sua loja já está no ar 🎉'); refresh();

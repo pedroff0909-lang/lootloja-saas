@@ -60,6 +60,9 @@ const SQLITE_SCHEMA = `
     name TEXT NOT NULL,
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
+    terms_version TEXT,
+    terms_accepted_at TEXT,
+    deleted_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS stores (
@@ -80,6 +83,7 @@ const SQLITE_SCHEMA = `
     payout_pix_key TEXT,
     payout_pix_receiver_name TEXT,
     payout_pix_receiver_city TEXT,
+    deleted_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS memberships (
@@ -351,6 +355,10 @@ function createSqliteDb(dbPath = DB_PATH) {
     const cols = new Set(raw.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
     if (!cols.has(column)) raw.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
   };
+  addColumn('users', 'terms_version', 'terms_version TEXT');
+  addColumn('users', 'terms_accepted_at', 'terms_accepted_at TEXT');
+  addColumn('users', 'deleted_at', 'deleted_at TEXT');
+  addColumn('stores', 'deleted_at', 'deleted_at TEXT');
   addColumn('stores', 'pix_key', 'pix_key TEXT');
   addColumn('stores', 'pix_receiver_name', 'pix_receiver_name TEXT');
   addColumn('stores', 'pix_receiver_city', 'pix_receiver_city TEXT');
@@ -462,8 +470,14 @@ const PG_SCHEMA = `
     name text NOT NULL,
     email text NOT NULL UNIQUE,
     password_hash text NOT NULL,
+    terms_version text,
+    terms_accepted_at timestamptz,
+    deleted_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version text;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at timestamptz;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
   CREATE TABLE IF NOT EXISTS stores (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     owner_user_id bigint NOT NULL REFERENCES users(id),
@@ -482,8 +496,10 @@ const PG_SCHEMA = `
     payout_pix_key text,
     payout_pix_receiver_name text,
     payout_pix_receiver_city text,
+    deleted_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
   -- Migração idempotente: Pix da loja pública do vendedor.
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;

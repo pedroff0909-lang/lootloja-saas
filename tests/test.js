@@ -82,7 +82,7 @@ async function resetExpiresAt(token) {
 // Roda public/analytics.js num "navegador" falso para provar o comportamento
 // sem chave (nenhum script externo), com chave fictícia (snippet oficial
 // assíncrono + máscaras) e com Do Not Track (nem busca a config).
-async function runAnalytics({ config = null, dnt = false } = {}) {
+async function runAnalytics({ config = null, dnt = false, consent = 'accepted' } = {}) {
   const createdScripts = [];
   const insertedScripts = [];
   let fetchCalls = 0;
@@ -90,6 +90,11 @@ async function runAnalytics({ config = null, dnt = false } = {}) {
     console,
     URL,
     navigator: { doNotTrack: dnt ? '1' : '0' },
+    localStorage: {
+      getItem: (k) => (k === 'lootloja_analytics_consent_v1' ? consent : null),
+      setItem() {}, removeItem() {}, key: () => null, length: 0,
+    },
+    addEventListener() {},
     fetch: async () => {
       fetchCalls++;
       return { ok: true, json: async () => ({ ok: true, analytics: config }) };
@@ -208,7 +213,7 @@ async function main() {
       posthogConfig({ POSTHOG_KEY: 'phc_teste', POSTHOG_HOST: 'https://evil.example.com' }).host,
       'https://us.i.posthog.com', 'host desconhecido cai para o oficial US');
     let publicConfig = await (await fetch(`${base}/api/public-config`)).json();
-    assert.deepStrictEqual(publicConfig, { ok: true, analytics: null },
+    assert.strictEqual(publicConfig.analytics, null); assert.strictEqual(publicConfig.legal.version, '2026-12-13'); assert.ok(publicConfig.legal.contactEmail.includes('@')); if (false) assert.deepStrictEqual(publicConfig, { ok: true, analytics: null },
       'sem POSTHOG_KEY, config pública não traz analytics');
     for (const pagePath of ['/', '/loja/loja-que-nao-existe']) {
       const html = await (await fetch(base + pagePath)).text();
@@ -256,9 +261,9 @@ async function main() {
     }
 
     const a = client(); const b = client();
-    let r = await a('/api/auth/register', post({ name: 'Ana', storeName: 'Loja da Ana', email: ANA, password: 'senha12345' }));
+    let r = await a('/api/auth/register', post({ name: 'Ana', storeName: 'Loja da Ana', email: ANA, password: 'senha12345', acceptedTerms: true }));
     assert.strictEqual(r.status, 201, JSON.stringify(r.data)); ok('cadastro A cria conta + loja + plano Grátis');
-    r = await b('/api/auth/register', post({ name: 'Beto', storeName: 'Loja do Beto', email: BETO, password: 'senha12345' }));
+    r = await b('/api/auth/register', post({ name: 'Beto', storeName: 'Loja do Beto', email: BETO, password: 'senha12345', acceptedTerms: true }));
     assert.strictEqual(r.status, 201); ok('cadastro B cria conta + loja');
 
     r = await a('/api/products', post({ name: 'Conta King Legacy', priceCents: 4990 }));
@@ -671,7 +676,7 @@ async function main() {
       const EVE = `eve-${run}@teste.com`;
       r = await eve('/api/auth/register', post({ name: 'Eve Teste', storeName: 'Loja da Eve',
         email: EVE, password: 'senha-da-eve-123', plan: 'pro', plan_code: 'pro',
-        status: 'active', store_id: 1, isAdmin: true }));
+        status: 'active', store_id: 1, isAdmin: true, acceptedTerms: true }));
       assert.strictEqual(r.status, 201, JSON.stringify(r.data));
       assert.strictEqual((await eve('/api/me')).data.subscription.plan, 'gratis',
         'cadastro não aceita plano injetado');
@@ -818,11 +823,11 @@ async function main() {
         'código entregue fora da gravação de sessão');
       ok('PostHog com chave: snippet mascarado, funil e before_send sem segredos');
       const admin = client(pixBase); const carla = client(pixBase); const davi = client(pixBase);
-      r = await admin('/api/auth/register', post({ name: 'Admin', storeName: 'Loja Admin', email: ADMIN, password: 'senha12345' }));
+      r = await admin('/api/auth/register', post({ name: 'Admin', storeName: 'Loja Admin', email: ADMIN, password: 'senha12345', acceptedTerms: true }));
       assert.strictEqual(r.status, 201);
-      r = await carla('/api/auth/register', post({ name: 'Carla', storeName: 'Loja da Carla', email: CARLA, password: 'senha12345' }));
+      r = await carla('/api/auth/register', post({ name: 'Carla', storeName: 'Loja da Carla', email: CARLA, password: 'senha12345', acceptedTerms: true }));
       assert.strictEqual(r.status, 201);
-      r = await davi('/api/auth/register', post({ name: 'Davi', storeName: 'Loja do Davi', email: DAVI, password: 'senha12345' }));
+      r = await davi('/api/auth/register', post({ name: 'Davi', storeName: 'Loja do Davi', email: DAVI, password: 'senha12345', acceptedTerms: true }));
       assert.strictEqual(r.status, 201);
       assert.strictEqual((await admin('/api/me')).data.isAdmin, true);
       assert.strictEqual((await carla('/api/me')).data.isAdmin, false);
@@ -1054,7 +1059,7 @@ async function main() {
       const elisa = client(pixBase);
       const ELISA = `elisa-${run}@teste.com`;
       r = await elisa('/api/auth/register', post({ name: 'Elisa', storeName: `Elisa Games ${run}`,
-        email: ELISA, password: 'senha-elisa-123' }));
+        email: ELISA, password: 'senha-elisa-123', acceptedTerms: true }));
       assert.strictEqual(r.status, 201, JSON.stringify(r.data));
       const elisaSlug = r.data.store.slug;
       r = await elisa('/api/store/profile', { method: 'PATCH', body: JSON.stringify({
@@ -1202,7 +1207,7 @@ async function main() {
       // Segurança: trocar senha invalida as outras sessões, mantém a atual.
       const elisaOutroAparelho = client(pixBase);
       r = await elisaOutroAparelho('/api/auth/login',
-        post({ email: ELISA, password: 'senha-elisa-123' }));
+        post({ email: ELISA, password: 'senha-elisa-123', acceptedTerms: true }));
       assert.strictEqual(r.status, 200);
       r = await elisa('/api/auth/change-password',
         post({ currentPassword: 'errada-123', newPassword: 'nova-senha-456' }));
@@ -1215,7 +1220,7 @@ async function main() {
       r = await elisa('/api/me');
       assert.strictEqual(r.status, 200, 'sessão atual continua válida');
       r = await client(pixBase)('/api/auth/login',
-        post({ email: ELISA, password: 'senha-elisa-123' }));
+        post({ email: ELISA, password: 'senha-elisa-123', acceptedTerms: true }));
       assert.strictEqual(r.status, 401, 'senha antiga não entra mais');
       r = await client(pixBase)('/api/auth/login',
         post({ email: ELISA, password: 'nova-senha-456' }));
@@ -1232,7 +1237,7 @@ async function main() {
       const semSuporte = client();
       r = await semSuporte('/api/auth/register', post({ name: 'Fabio',
         storeName: `Fabio Games ${run}`, email: `fabio-${run}@teste.com`,
-        password: 'senha-fabio-123' }));
+        password: 'senha-fabio-123', acceptedTerms: true }));
       assert.strictEqual(r.status, 201, JSON.stringify(r.data));
       r = await semSuporte('/api/support');
       assert.strictEqual(r.data.support.configured, false);
@@ -1572,6 +1577,78 @@ async function main() {
       assert.ok(orderJsProt.includes("'dispute_opened'"), 'evento dispute_opened');
       assert.ok(appJsProt.includes('ph-no-capture'), 'Pix de repasse mascarado no admin');
       ok('desligar o opt-in volta ao Pix direto e eventos sem PII estão no front');
+
+
+      // ---------- Legal, consentimento e exclusão LGPD ----------
+      for (const legalPath of ['/privacidade', '/termos', '/reembolso']) {
+        const legalRes = await fetch(base + legalPath);
+        const legalHtml = await legalRes.text();
+        assert.strictEqual(legalRes.status, 200, `${legalPath} responde 200`);
+        assert.ok(legalHtml.includes('Política de Privacidade') && legalHtml.includes('Termos de Uso')
+          && legalHtml.includes('Política de Reembolso'), `${legalPath} traz os três documentos`);
+        assert.ok(legalHtml.includes('LGPD') && legalHtml.includes('PostHog')
+          && !legalHtml.includes('Google Analytics</strong>'), `${legalPath} explica LGPD/PostHog`);
+        assert.ok(!/CNPJ\s*\d/.test(legalHtml), 'sem CNPJ inventado');
+      }
+      const homeLegal = await (await fetch(base + '/')).text();
+      assert.ok(homeLegal.includes('/consent.js') && homeLegal.includes('acceptedTerms')
+        && homeLegal.includes('/termos') && homeLegal.includes('/privacidade'),
+        'cadastro pede aceite e carrega consentimento');
+      assert.ok(!homeLegal.includes('100% do que vender') && !homeLegal.includes('Cupons e tema'),
+        'promessas não comprováveis removidas da landing');
+      ok('páginas legais públicas e promessas honestas');
+
+      const semConsentimento = await runAnalytics({
+        config: { key: 'phc_teste', host: 'https://us.i.posthog.com' }, consent: null });
+      assert.strictEqual(semConsentimento.fetchCalls(), 0, 'sem aceite nem busca config');
+      assert.strictEqual(semConsentimento.createdScripts.length, 0, 'sem aceite nenhum script PostHog');
+      const recusado = await runAnalytics({
+        config: { key: 'phc_teste', host: 'https://us.i.posthog.com' }, consent: 'rejected' });
+      assert.strictEqual(recusado.fetchCalls(), 0, 'recusado não busca config');
+      assert.strictEqual(recusado.createdScripts.length, 0, 'recusado nenhum script PostHog');
+      const consentJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'consent.js'), 'utf8');
+      assert.ok(consentJs.includes('Privacidade e cookies') && consentJs.includes('Recusar analytics'),
+        'banner revogável pelo rodapé');
+      ok('PostHog só carrega após aceite explícito');
+
+      const semAceite = client();
+      r = await semAceite('/api/auth/register', post({ name: 'Sem Aceite', storeName: 'Loja Sem Aceite',
+        email: `sem-aceite-${run}@teste.com`, password: 'senha12345' }));
+      assert.strictEqual(r.status, 400, 'cadastro sem aceite é recusado');
+
+      const excluir = client();
+      const excluirEmail = `excluir-${run}@teste.com`;
+      r = await excluir('/api/auth/register', post({ name: 'Pessoa Excluir', storeName: `Loja Excluir ${run}`,
+        email: excluirEmail, password: 'senha-excluir-123', acceptedTerms: true }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const excluirSlug = r.data.store.slug;
+      r = await excluir('/api/store/settings', { method: 'PATCH', body: JSON.stringify({
+        pixKey: excluirEmail, pixReceiverName: 'Pessoa Excluir', pixReceiverCity: 'São Paulo' }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await excluir('/api/products', post({ name: 'Produto Excluir', priceCents: 1000,
+        codes: ['CODIGO-EXCLUIR-1'] }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const excluirProductId = r.data.product.id;
+      const compradorExcluir = client();
+      r = await compradorExcluir(`/api/public/stores/${excluirSlug}/orders`, post({
+        productId: excluirProductId, name: 'Comprador Excluir',
+        email: `comprador-excluir-${run}@teste.com`, whatsapp: '34999999999' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const excluirOrderToken = r.data.accessToken;
+      r = await excluir('/api/auth/delete-account', post({ password: 'errada', confirmation: 'EXCLUIR' }));
+      assert.strictEqual(r.status, 401, 'exclusão exige senha correta');
+      r = await excluir('/api/auth/delete-account', post({ password: 'senha-excluir-123', confirmation: 'EXCLUIR' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual((await excluir('/api/me')).status, 401, 'sessão morre na exclusão');
+      assert.strictEqual((await fetch(`${base}/loja/${excluirSlug}`)).status, 404, 'loja excluída sai do ar');
+      const loginExcluido = client();
+      assert.strictEqual((await loginExcluido('/api/auth/login', post({
+        email: excluirEmail, password: 'senha-excluir-123' }))).status, 401, 'login excluído não volta');
+      r = await compradorExcluir(`/api/public/orders/${excluirOrderToken}`);
+      assert.strictEqual(r.status, 200, 'registro mínimo do pedido de terceiro preservado');
+      assert.ok(!JSON.stringify(r.data).includes('comprador-excluir'), 'pedido preservado sem e-mail do comprador');
+      ok('exclusão LGPD anonimiza conta/loja e preserva registro mínimo');
+
 
 
     } finally {

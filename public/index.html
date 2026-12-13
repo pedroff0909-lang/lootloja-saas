@@ -21,11 +21,11 @@
   <div id="auth" class="auth-wrap">
     <section class="hero" aria-label="Sobre a LootLoja">
       <p class="hero-kicker">SaaS para vendedores de jogos</p>
-      <h1>Sua loja de games, <span class="grad">profissional</span> e sem comissão.</h1>
-      <p class="hero-sub">Venda códigos, contas e itens digitais com entrega automática e fique com 100% do que vender.</p>
+      <h1>Sua loja de games, <span class="grad">profissional</span> e organizada.</h1>
+      <p class="hero-sub">Venda produtos digitais lícitos com loja pública, Pix e entrega do código após a confirmação do pagamento.</p>
       <ul class="hero-points">
-        <li><span aria-hidden="true">💸</span><strong>0% de comissão</strong><small>Você paga só a assinatura</small></li>
-        <li><span aria-hidden="true">⚡</span><strong>Entrega automática</strong><small>Código enviado na hora da compra</small></li>
+        <li><span aria-hidden="true">💸</span><strong>Pix direto na venda comum</strong><small>Sem comissão; compra protegida opcional tem 10%</small></li>
+        <li><span aria-hidden="true">⚡</span><strong>Entrega após confirmação</strong><small>Código liberado quando o Pix é confirmado</small></li>
         <li><span aria-hidden="true">🚀</span><strong>Planos a partir de R$ 29,90</strong><small>Comece grátis, evolua quando vender</small></li>
       </ul>
     </section>
@@ -40,10 +40,10 @@
       <form id="registerForm" role="tabpanel" aria-labelledby="tab-register">
         <h2>Crie sua loja grátis</h2>
         <label>Seu nome
-          <input name="name" placeholder="Ex.: Pedro" autocomplete="name" required>
+          <input name="name" placeholder="Ex.: Ana" autocomplete="name" required>
         </label>
         <label>Nome da sua loja
-          <input name="storeName" placeholder="Ex.: Pedro Games" required>
+          <input name="storeName" placeholder="Ex.: Ana Games" required>
         </label>
         <label>E-mail
           <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
@@ -54,8 +54,12 @@
         <label class="hp-field" aria-hidden="true">Site
           <input name="website" tabindex="-1" autocomplete="off">
         </label>
+        <label class="check-label terms-check">
+          <input type="checkbox" name="acceptedTerms" required>
+          <span>Li e aceito os <a href="/termos" target="_blank" rel="noopener">Termos de Uso</a> e a <a href="/privacidade" target="_blank" rel="noopener">Política de Privacidade</a>.</span>
+        </label>
         <button class="btn-primary">Criar conta grátis</button>
-        <p class="form-hint">Sem cartão. Você começa no plano Grátis.</p>
+        <p class="form-hint">Sem cartão. Você começa no plano Grátis. Usamos nome, e-mail e nome da loja só para criar e operar sua conta.</p>
       </form>
 
       <form id="loginForm" role="tabpanel" aria-labelledby="tab-login" hidden>
@@ -71,7 +75,7 @@
 
       <form id="forgotForm" role="tabpanel" aria-labelledby="tab-forgot" hidden>
         <h2>Recuperar senha</h2>
-        <p class="form-hint">Informe seu e-mail e enviamos um link para criar uma nova senha.</p>
+        <p class="form-hint">Informe seu e-mail e enviamos um link para criar uma nova senha. Usamos o e-mail só para recuperação e segurança da conta.</p>
         <label>E-mail
           <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
         </label>
@@ -196,7 +200,7 @@
             </div>
             <label class="upload-btn" for="imageInput">📷 Escolher foto da galeria</label>
             <input type="file" id="imageInput" class="ph-no-capture" accept="image/jpeg,image/png,image/webp" hidden>
-            <p class="form-hint">A foto é comprimida no seu celular antes de enviar (máx. 800px).</p>
+            <p class="form-hint">A foto é comprimida no seu celular antes de enviar (máx. 800px). Use só imagem que você tem direito de publicar.</p>
             <label>…ou cole a URL de uma imagem
               <input name="imageUrl" type="url" inputmode="url" placeholder="https://exemplo.com/foto.jpg" maxlength="500">
             </label>
@@ -305,7 +309,7 @@
             <ul>
               <li>Até 5 produtos</li>
               <li>Loja básica</li>
-              <li>Entrega manual</li>
+              <li>Entrega após confirmação do Pix</li>
             </ul>
             <p class="current-tag" hidden>Seu plano atual</p>
           </article>
@@ -314,10 +318,10 @@
             <h3>Pro</h3>
             <p class="price">R$ 29,90<small>/mês</small></p>
             <ul>
-              <li>Produtos ilimitados</li>
+              <li>Até 100 produtos</li>
               <li>Entrega automática de códigos</li>
-              <li>Cupons e tema personalizado</li>
-              <li>Relatórios de vendas</li>
+              <li>Até 5 produtos em destaque</li>
+              <li>Carteira e resumo de vendas</li>
             </ul>
             <button type="button" class="btn-primary" data-plan="pro">Assinar Pro — R$ 29,90/mês</button>
             <p class="current-tag" hidden>Seu plano atual</p>
@@ -328,9 +332,9 @@
             <ul>
               <li>Tudo do Pro</li>
               <li>🏭 Lista de fornecedores de gift cards (Brasil, EUA, Europa e Ásia)</li>
-              <li>Equipe e permissões</li>
-              <li>Recuperação de carrinho</li>
-              <li>Suporte prioritário</li>
+              <li>Destaques sem limite numérico</li>
+              <li>Chat com compradores</li>
+              <li>Suporte pelo canal configurado</li>
             </ul>
             <button type="button" class="btn-ghost" data-plan="loja">Assinar Loja — R$ 59,90/mês</button>
             <p class="current-tag" hidden>Seu plano atual</p>
@@ -389,7 +393,7 @@
               </div>
               <label class="upload-btn" for="logoInput">📷 Escolher logo da galeria</label>
               <input type="file" id="logoInput" class="ph-no-capture" accept="image/jpeg,image/png,image/webp" hidden>
-              <p class="form-hint">A imagem é comprimida no seu celular antes de enviar.</p>
+              <p class="form-hint">A imagem é comprimida no seu celular antes de enviar. Use só logo/imagem que você tem direito de publicar.</p>
               <label>…ou cole a URL de uma imagem
                 <input name="logoUrl" type="url" inputmode="url" placeholder="https://exemplo.com/logo.jpg" maxlength="500">
               </label>
@@ -484,6 +488,17 @@
             </label>
             <p class="form-hint">Ao trocar, as outras sessões (outros aparelhos) são desconectadas na hora.</p>
             <button class="btn-primary">Trocar senha</button>
+          </form>
+          <form id="deleteAccountForm" class="product-form danger-zone">
+            <h3>Excluir minha conta e loja</h3>
+            <p class="form-hint">A loja sai do ar e seus dados pessoais são apagados ou anonimizados. Registros financeiros mínimos podem ser preservados por obrigação legal e prevenção de fraude. Se houver compra protegida aguardando repasse ou disputa, resolva antes.</p>
+            <label>Confirme sua senha
+              <input name="password" type="password" autocomplete="current-password" required>
+            </label>
+            <label>Digite EXCLUIR para confirmar
+              <input name="confirmation" autocomplete="off" required>
+            </label>
+            <button class="btn-ghost danger">Excluir conta e loja definitivamente</button>
           </form>
         </div>
 
@@ -583,6 +598,7 @@
 
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
+<script src="/consent.js"></script>
 <script src="/analytics.js"></script>
 <script src="chat-ui.js"></script>
 <script src="app.js"></script>

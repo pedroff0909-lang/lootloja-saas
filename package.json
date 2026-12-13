@@ -11,10 +11,10 @@
   "private": true,
   "scripts": {
     "backup": "node scripts/backup.js",
-    "check": "node --check src/server.js && node --check src/db.js && node --check src/auth.js && node --check src/email.js && node --check src/asaas.js && node --check src/pix.js && node --check src/analytics.js && node --check src/suppliers.js && node --check api/index.js && node --check public/analytics.js && node --check public/app.js && node --check public/store.js && node --check public/order.js && node --check public/chat.js && node --check public/chat-ui.js && node --check scripts/backup.js && node --check scripts/restore.js && node --check tests/test.js",
+    "check": "node --check src/server.js && node --check src/db.js && node --check src/auth.js && node --check src/email.js && node --check src/asaas.js && node --check src/pix.js && node --check src/analytics.js && node --check src/suppliers.js && node --check api/index.js && node --check public/consent.js && node --check public/analytics.js && node --check public/legal.js && node --check public/app.js && node --check public/store.js && node --check public/order.js && node --check public/chat.js && node --check public/chat-ui.js && node --check scripts/backup.js && node --check scripts/restore.js && node --check tests/test.js",
     "restore": "node scripts/restore.js",
     "start": "node src/server.js",
     "test": "node tests/test.js"
   },
-  "version": "1.9.0"
+  "version": "1.10.0"
 }
