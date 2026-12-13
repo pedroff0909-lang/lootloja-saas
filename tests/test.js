@@ -293,6 +293,177 @@ async function main() {
       'aviso não vaza token nem senha');
     ok('recuperação troca a senha e avisa o dono por e-mail');
 
+    // ---------- Loja pública do vendedor ----------
+    const slugAna = (await a('/api/me')).data.store.slug;
+    const slugBeto = (await b('/api/me')).data.store.slug;
+    const comprador = client();
+    r = await comprador(`/api/public/stores/${slugAna}`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.store.name, 'Loja da Ana');
+    assert.strictEqual(r.data.store.pixConfigured, false);
+    const publicFull = r.data.products.find((x) => x.id === productFull);
+    assert.ok(publicFull, 'produto ativo aparece na loja pública');
+    assert.strictEqual(publicFull.stockAvailable, 5);
+    assert.strictEqual(publicFull.priceCents, 3490);
+    assert.ok(!r.data.products.some((x) => x.id === productA), 'produto pausado NÃO aparece');
+    assert.ok(!JSON.stringify(r.data).includes(ANA), 'loja pública não expõe e-mail do dono');
+    assert.ok(!JSON.stringify(r.data).includes('ROBUX-001'), 'loja pública não expõe códigos de estoque');
+    ok('loja pública lista só produtos ativos, sem dados privados');
+
+    r = await comprador('/api/public/stores/loja-que-nao-existe');
+    assert.strictEqual(r.status, 404);
+    let page = await fetch(`${base}/loja/loja-que-nao-existe`);
+    assert.strictEqual(page.status, 404, 'página de slug inexistente é 404');
+    assert.match(await page.text(), /não encontramos/i);
+    page = await fetch(`${base}/loja/${slugAna}`);
+    assert.strictEqual(page.status, 200);
+    assert.match(await page.text(), /storeProducts/);
+    ok('slug inexistente responde 404 amigável; loja existente abre');
+
+    // Sem Pix configurado: mostra produtos, mas não vende.
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: productFull, name: 'Comprador Um', email: `comprador1-${run}@teste.com` }));
+    assert.strictEqual(r.status, 409);
+    assert.match(r.data.error, /não configurou o Pix/);
+    ok('sem Pix do vendedor, compra fica indisponível com aviso honesto');
+
+    r = await a('/api/store/settings', { method: 'PATCH',
+      body: JSON.stringify({ pixKey: 'chave com espaco', pixReceiverName: 'Ana', pixReceiverCity: 'Patos de Minas' }) });
+    assert.strictEqual(r.status, 400, 'chave Pix inválida é recusada');
+    r = await a('/api/store/settings', { method: 'PATCH',
+      body: JSON.stringify({ pixKey: `loja-ana-${run}@teste.com`, pixReceiverName: 'Ana Vendedora', pixReceiverCity: 'Patos de Minas' }) });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.store.pixConfigured, true);
+    assert.strictEqual(r.data.store.publicUrl, `${APP_URL_TESTE}/loja/${slugAna}`);
+    r = await b('/api/store/settings');
+    assert.strictEqual(r.data.store.slug, slugBeto);
+    assert.strictEqual(r.data.store.pixConfigured, false, 'configuração da Ana não vaza para o Beto');
+    ok('vendedor configura Pix da loja; isolamento nas configurações');
+
+    // Compra sem cadastro: valor do servidor, código NÃO consumido ainda.
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: productFull, name: 'Comprador Um', email: `comprador1-${run}@teste.com`,
+        whatsapp: '(34) 99999-0001', totalCents: 1 }));
+    assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+    assert.strictEqual(r.data.order.status, 'pending');
+    assert.strictEqual(r.data.order.totalCents, 3490, 'valor vem do servidor, não do cliente');
+    assert.strictEqual(r.data.order.deliveredCode, null);
+    assert.ok(r.data.brCode === undefined && r.data.order.brCode.includes(`loja-ana-${run}@teste.com`),
+      'Pix vai para a chave DO VENDEDOR');
+    assert.ok(r.data.order.brCode.includes('540534.90'), 'BR Code com valor do produto');
+    assert.ok(r.data.order.brCode.includes(r.data.order.txid), 'BR Code com txid do pedido');
+    assert.ok(r.data.order.qrSvg.startsWith('<svg'), 'QR Code do pedido em SVG');
+    assert.ok(r.data.accessToken.length >= 43, 'token do pedido com 32 bytes aleatórios');
+    assert.strictEqual(r.data.trackingUrl, `${APP_URL_TESTE}/pedido/${r.data.accessToken}`);
+    const order1 = r.data.order.id; const token1 = r.data.accessToken;
+    r = await comprador(`/api/public/stores/${slugAna}`);
+    assert.strictEqual(r.data.products.find((x) => x.id === productFull).stockAvailable, 5,
+      'pedido pendente não consome estoque');
+    ok('compra cria pedido pending com Pix do vendedor, sem consumir código');
+
+    r = await comprador(`/api/public/orders/${token1}`);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.data.order.status, 'pending');
+    assert.strictEqual(r.data.order.deliveredCode, null, 'código não aparece antes da entrega');
+    r = await comprador('/api/public/orders/token-errado-que-nao-existe');
+    assert.strictEqual(r.status, 404, 'token errado não vê o pedido');
+    page = await fetch(`${base}/pedido/${token1}`);
+    assert.strictEqual(page.status, 200);
+    page = await fetch(`${base}/pedido/token-errado-que-nao-existe`);
+    assert.strictEqual(page.status, 404);
+    ok('página do pedido exige o token certo e não vaza código pendente');
+
+    // Isolamento: Beto não vê nem decide pedido da Ana.
+    r = await b('/api/orders');
+    assert.ok(!r.data.orders.some((o) => o.id === order1), 'Beto não lista pedido da Ana');
+    r = await b(`/api/orders/${order1}/confirm`, post({}));
+    assert.strictEqual(r.status, 404, 'Beto não confirma pedido da Ana');
+    r = await b(`/api/orders/${order1}/cancel`, post({}));
+    assert.strictEqual(r.status, 404, 'Beto não cancela pedido da Ana');
+    r = await a('/api/orders');
+    const listedOrder = r.data.orders.find((o) => o.id === order1);
+    assert.ok(listedOrder && listedOrder.customer_name === 'Comprador Um');
+    assert.strictEqual(listedOrder.customer_whatsapp, '(34) 99999-0001');
+    assert.ok(!('access_token_hash' in listedOrder), 'hash do token nunca sai na API');
+    ok('ISOLAMENTO: outra loja não vê, confirma nem cancela o pedido');
+
+    // Confirmar entrega uma única vez e baixa o estoque.
+    r = await a(`/api/orders/${order1}/confirm`, post({}));
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.order.status, 'delivered');
+    assert.strictEqual(r.data.order.delivered_code, 'ROBUX-001');
+    r = await comprador(`/api/public/orders/${token1}`);
+    assert.strictEqual(r.data.order.status, 'delivered');
+    assert.strictEqual(r.data.order.deliveredCode, 'ROBUX-001', 'comprador vê o código com o token');
+    r = await comprador(`/api/public/stores/${slugAna}`);
+    assert.strictEqual(r.data.products.find((x) => x.id === productFull).stockAvailable, 4);
+    r = await a(`/api/orders/${order1}/confirm`, post({}));
+    assert.strictEqual(r.status, 409, 'confirmar de novo não entrega outro código');
+    r = await comprador(`/api/public/stores/${slugAna}`);
+    assert.strictEqual(r.data.products.find((x) => x.id === productFull).stockAvailable, 4,
+      'estoque baixou uma única vez');
+    const outboxLoja = (await a('/api/dev/outbox')).data.emails;
+    assert.ok(outboxLoja.some((e) => e.template === 'order_created_seller' && e.to_email === ANA),
+      'vendedor é avisado do novo pedido');
+    const deliveredEmail = outboxLoja.find((e) => e.template === 'order_delivered');
+    assert.ok(deliveredEmail && deliveredEmail.body.includes('ROBUX-001'),
+      'comprador recebe o código por e-mail (outbox)');
+    ok('confirmar pagamento entrega o código uma única vez e baixa estoque');
+
+    // Cancelar não entrega nem baixa estoque.
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: productFull, name: 'Comprador Dois', email: `comprador2-${run}@teste.com` }));
+    assert.strictEqual(r.status, 201);
+    const order2 = r.data.order.id; const token2 = r.data.accessToken;
+    r = await a(`/api/orders/${order2}/cancel`, post({}));
+    assert.strictEqual(r.status, 200);
+    r = await comprador(`/api/public/orders/${token2}`);
+    assert.strictEqual(r.data.order.status, 'canceled');
+    assert.strictEqual(r.data.order.deliveredCode, null);
+    r = await a(`/api/orders/${order2}/confirm`, post({}));
+    assert.strictEqual(r.status, 409, 'pedido cancelado não confirma');
+    r = await comprador(`/api/public/stores/${slugAna}`);
+    assert.strictEqual(r.data.products.find((x) => x.id === productFull).stockAvailable, 4);
+    ok('cancelar pedido não entrega código nem baixa estoque');
+
+    // Estoque que zera entre o pedido e a confirmação.
+    r = await a('/api/products', post({ name: 'Último código', priceCents: 1500, codes: 'ULTIMO-001' }));
+    assert.strictEqual(r.status, 201);
+    const lastProduct = r.data.product.id;
+    const buyLast = (n) => comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: lastProduct, name: `Comprador ${n}`, email: `comprador${n}-${run}@teste.com` }));
+    const last1 = await buyLast(3); const last2 = await buyLast(4);
+    assert.strictEqual(last1.status, 201); assert.strictEqual(last2.status, 201);
+    r = await a(`/api/orders/${last1.data.order.id}/confirm`, post({}));
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.data.order.delivered_code, 'ULTIMO-001');
+    r = await a(`/api/orders/${last2.data.order.id}/confirm`, post({}));
+    assert.strictEqual(r.status, 409);
+    assert.match(r.data.error, /Estoque zerado/);
+    r = await comprador(`/api/public/orders/${last2.data.accessToken}`);
+    assert.strictEqual(r.data.order.status, 'pending', 'sem estoque, pedido segue pendente');
+    assert.strictEqual(r.data.order.deliveredCode, null);
+    r = await buyLast(5);
+    assert.strictEqual(r.status, 409, 'produto esgotado não aceita novo pedido');
+    assert.match(r.data.error, /esgotado/i);
+    ok('estoque zerado na confirmação dá erro claro e não entrega');
+
+    // Produto de outra loja / pausado não compra pela loja da Ana.
+    r = await b('/api/products', post({ name: 'Produto do Beto', priceCents: 2000, codes: 'BETO-001' }));
+    assert.strictEqual(r.status, 201);
+    const betoProduct = r.data.product.id;
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: betoProduct, name: 'Comprador Seis', email: `comprador6-${run}@teste.com` }));
+    assert.strictEqual(r.status, 404, 'produto de outra loja não compra aqui');
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: productA, name: 'Comprador Seis', email: `comprador6-${run}@teste.com` }));
+    assert.strictEqual(r.status, 404, 'produto pausado não compra');
+    r = await comprador(`/api/public/stores/${slugAna}/orders`,
+      post({ productId: productFull, name: 'Comprador Seis', email: 'email-invalido' }));
+    assert.strictEqual(r.status, 400, 'e-mail do comprador é validado');
+    ok('compra pública valida loja, produto ativo e e-mail do comprador');
+
+
     // Backup -> restauração em cópia -> conferir dados (só SQLite; no
     // Postgres o backup é do provedor — Supabase/pg_dump).
     if (testDatabaseUrl) {

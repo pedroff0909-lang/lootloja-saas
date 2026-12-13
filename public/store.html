@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070b1a">
+<title>Loja — LootLoja</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="/" aria-label="LootLoja — início">
+    <span class="logo-mark" aria-hidden="true">🎮</span>
+    <span class="logo-text">Loot<em>Loja</em></span>
+  </a>
+  <p class="badge">⚡ Entrega após confirmação do Pix</p>
+</header>
+
+<main class="store-main">
+  <section class="store-hero" aria-label="Loja">
+    <p class="hero-kicker">Loja oficial no LootLoja</p>
+    <h1 id="storeName">Carregando loja…</h1>
+    <p class="hero-sub">Escolha o produto, pague via Pix direto para a loja e receba o código na página do pedido assim que o pagamento for confirmado.</p>
+    <p id="pixWarning" class="pix-warning" hidden>⚠️ Esta loja ainda não configurou o Pix para receber. Você pode ver os produtos, mas a compra está indisponível por enquanto.</p>
+  </section>
+
+  <section class="store-tools" aria-label="Buscar produtos">
+    <label>Buscar
+      <input id="searchInput" type="search" placeholder="Ex.: Robux, conta, gift card…" autocomplete="off">
+    </label>
+    <label>Categoria
+      <select id="categoryFilter"><option value="">Todas</option></select>
+    </label>
+  </section>
+
+  <ul id="storeProducts" class="store-grid" aria-live="polite"></ul>
+
+  <section id="checkoutBox" class="checkout-box" hidden aria-label="Finalizar compra">
+    <h2 id="checkoutTitle">Finalizar compra</h2>
+    <p class="section-sub" id="checkoutSub"></p>
+    <form id="checkoutForm">
+      <label>Seu nome *
+        <input name="name" placeholder="Como a loja pode te chamar" autocomplete="name" required>
+      </label>
+      <label>Seu e-mail *
+        <input name="email" type="email" placeholder="voce@email.com" autocomplete="email" required>
+      </label>
+      <label>WhatsApp (opcional)
+        <input name="whatsapp" inputmode="tel" placeholder="(34) 99999-9999" autocomplete="tel">
+      </label>
+      <div class="row">
+        <button class="btn-primary" id="checkoutSubmit">Comprar via Pix</button>
+        <button type="button" class="btn-ghost" id="checkoutCancel">Voltar</button>
+      </div>
+      <p class="form-hint">Sem cadastro. O pagamento vai direto para a chave Pix da loja; a liberação acontece quando a loja confirmar que o Pix caiu.</p>
+    </form>
+    <div id="orderPixBox"></div>
+  </section>
+
+  <p id="msg" class="toast" role="status" aria-live="polite"></p>
+</main>
+<script src="/store.js"></script>
+</body>
+</html>

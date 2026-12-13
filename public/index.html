@@ -90,7 +90,9 @@
     <nav class="side-nav" aria-label="Menu do painel">
       <button type="button" data-section="overview" aria-current="page"><span aria-hidden="true">🏠</span>Visão geral</button>
       <button type="button" data-section="products"><span aria-hidden="true">📦</span>Produtos</button>
+      <button type="button" data-section="orders"><span aria-hidden="true">🧾</span>Pedidos</button>
       <button type="button" data-section="plans"><span aria-hidden="true">👑</span>Planos</button>
+      <button type="button" data-section="settings"><span aria-hidden="true">⚙️</span>Config.</button>
       <button type="button" data-section="admin" id="adminNav" hidden><span aria-hidden="true">✅</span>Aprovações</button>
     </nav>
 
@@ -114,6 +116,19 @@
             <span class="stat-note">Você fica com tudo que vender</span>
           </article>
         </div>
+        <article class="store-link-card">
+          <h3>🔗 Link da sua loja pública</h3>
+          <p class="section-sub">Compartilhe com seus clientes: eles veem os produtos, pagam via Pix direto para você e recebem o código após a sua confirmação.</p>
+          <label>Endereço da loja
+            <input id="storeLink" readonly value="">
+          </label>
+          <div class="row">
+            <button type="button" class="btn-primary" id="copyStoreLink">Copiar link</button>
+            <a class="btn-ghost btn-link" id="whatsStoreLink" href="#" target="_blank" rel="noopener">Compartilhar no WhatsApp</a>
+            <a class="btn-ghost btn-link" id="openStoreLink" href="#" target="_blank" rel="noopener">Abrir minha loja</a>
+          </div>
+          <p class="form-hint" id="storeLinkHint"></p>
+        </article>
         <div class="quick-actions">
           <button type="button" class="btn-primary" data-goto="products">＋ Cadastrar produto</button>
           <button type="button" class="btn-ghost" data-goto="plans">Fazer upgrade do plano</button>
@@ -231,6 +246,45 @@
           </div>
         </div>
       </div>
+      <div class="panel-section" data-panel="orders" hidden>
+        <h2>Pedidos</h2>
+        <p class="section-sub">Quando o Pix do comprador cair na sua conta, toque em <strong>Confirmar pagamento e entregar</strong> — um código sai do estoque e aparece para o comprador na hora.</p>
+        <div id="ordersList" class="orders-list"></div>
+      </div>
+
+      <div class="panel-section" data-panel="settings" hidden>
+        <h2>Configurações da loja</h2>
+        <p class="section-sub">Configure a chave Pix que vai receber as vendas da sua loja pública. O dinheiro cai direto na sua conta — o LootLoja não fica com nada.</p>
+        <form id="settingsForm" class="product-form">
+          <label>Nome da loja
+            <input name="name" maxlength="120" required>
+          </label>
+          <label>Chave Pix da loja
+            <input name="pixKey" placeholder="E-mail, CPF, CNPJ, celular +55… ou chave aleatória" maxlength="77" autocomplete="off">
+          </label>
+          <div class="form-row">
+            <label>Nome do recebedor
+              <input name="pixReceiverName" placeholder="Como aparece no banco" maxlength="120">
+            </label>
+            <label>Cidade do recebedor
+              <input name="pixReceiverCity" placeholder="Ex.: Patos de Minas" maxlength="80">
+            </label>
+          </div>
+          <p class="form-hint stock-hint">Sem chave Pix, sua loja pública mostra os produtos, mas a compra fica indisponível. Confira a chave com cuidado: pagamento enviado para chave errada não volta.</p>
+          <button class="btn-primary">Salvar configurações</button>
+        </form>
+        <article class="store-link-card">
+          <h3>🔗 Link da sua loja pública</h3>
+          <label>Endereço da loja
+            <input id="storeLinkSettings" readonly value="">
+          </label>
+          <div class="row">
+            <button type="button" class="btn-primary" id="copyStoreLinkSettings">Copiar link</button>
+            <a class="btn-ghost btn-link" id="whatsStoreLinkSettings" href="#" target="_blank" rel="noopener">Compartilhar no WhatsApp</a>
+          </div>
+        </article>
+      </div>
+
       <div class="panel-section" data-panel="admin" hidden>
         <h2>Aprovações Pix</h2>
         <p class="section-sub">Confira o pagamento no app do Nubank (valor e txid) antes de aprovar. Aprovar libera o plano por 30 dias.</p>

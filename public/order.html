@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070b1a">
+<title>Meu pedido — LootLoja</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="/" aria-label="LootLoja — início">
+    <span class="logo-mark" aria-hidden="true">🎮</span>
+    <span class="logo-text">Loot<em>Loja</em></span>
+  </a>
+  <p class="badge">🧾 Acompanhar pedido</p>
+</header>
+
+<main class="store-main">
+  <section class="checkout-box" aria-label="Status do pedido">
+    <p class="hero-kicker">Seu pedido</p>
+    <h1 id="orderTitle">Carregando pedido…</h1>
+    <div id="orderBody" aria-live="polite"></div>
+    <div class="row order-actions">
+      <button type="button" class="btn-ghost" id="refreshOrder">↻ Atualizar status</button>
+      <a class="btn-ghost btn-link" id="backToStore" href="/" hidden>Voltar para a loja</a>
+    </div>
+    <p class="form-hint">Guarde o link desta página: é aqui que o código do produto aparece quando a loja confirmar o pagamento.</p>
+  </section>
+  <p id="msg" class="toast" role="status" aria-live="polite"></p>
+</main>
+<script src="/order.js"></script>
+</body>
+</html>

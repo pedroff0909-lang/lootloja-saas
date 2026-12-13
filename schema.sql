@@ -36,8 +36,14 @@ CREATE TABLE IF NOT EXISTS users (
     owner_user_id bigint NOT NULL REFERENCES users(id),
     name text NOT NULL,
     slug text NOT NULL UNIQUE,
+    pix_key text,
+    pix_receiver_name text,
+    pix_receiver_city text,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -114,6 +120,7 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name text NOT NULL,
     email text NOT NULL,
+    whatsapp text,
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (store_id, email)
   );
@@ -125,8 +132,26 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
     status text NOT NULL DEFAULT 'paid' CHECK (status IN ('pending','paid','delivered','canceled','refunded')),
     total_cents integer NOT NULL,
     delivered_code text,
+    access_token_hash text UNIQUE,
+    txid text UNIQUE,
+    pix_payload text,
+    paid_at timestamptz,
+    delivered_at timestamptz,
+    canceled_at timestamptz,
+    updated_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE customers ADD COLUMN IF NOT EXISTS whatsapp text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS access_token_hash text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS txid text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS pix_payload text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS canceled_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid ON orders(txid) WHERE txid IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);
   CREATE TABLE IF NOT EXISTS payments (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,

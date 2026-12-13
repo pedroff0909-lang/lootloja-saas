@@ -88,4 +88,32 @@ function qrSvg(text) {
     + `<rect width="${size}" height="${size}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 
-module.exports = { config, isConfigured, isAdmin, buildBrCode, qrSvg, crc16 };
+// Valida e normaliza uma chave Pix informada pelo vendedor.
+// Aceita: e-mail, CPF (11 dígitos), CNPJ (14), celular (+55...) e EVP (UUID).
+// Nunca aceita espaços/controle nem chave longa demais para o BR Code.
+function validatePixKey(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return { key: null };
+  if (raw.length > 77 || /[\s\u0000-\u001f\u007f]/.test(raw)) {
+    return { error: 'Chave Pix inválida. Confira e tente de novo.' };
+  }
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(raw)) return { key: raw.toLowerCase() };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
+    return { key: raw.toLowerCase() };
+  }
+  const digits = raw.replace(/\D/g, '');
+  // Celular com DDI: +5511999999999 (12/13 dígitos começando com 55).
+  if (raw.startsWith('+')) {
+    if (/^\+55\d{10,11}$/.test(raw)) return { key: raw };
+    return { error: 'Chave Pix de celular inválida. Use o formato +5511999999999.' };
+  }
+  // CPF/CNPJ formatados ou só dígitos.
+  if (/^[\d.\-/]+$/.test(raw) && (digits.length === 11 || digits.length === 14)) {
+    // 11 dígitos pode ser CPF ou celular com DDD; como chave Pix, o banco
+    // diferencia pelo cadastro — mantemos só os dígitos (forma do CPF).
+    return { key: digits };
+  }
+  return { error: 'Chave Pix inválida. Use e-mail, CPF, CNPJ, celular (+55...) ou chave aleatória.' };
+}
+
+module.exports = { config, isConfigured, isAdmin, buildBrCode, qrSvg, crc16, validatePixKey };

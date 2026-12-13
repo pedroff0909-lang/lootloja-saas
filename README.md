@@ -39,7 +39,7 @@ npm start       # http://localhost:3000 (SQLite local)
 
 ```bash
 npm run check   # sintaxe de todos os arquivos JS
-npm test        # suíte completa contra SQLite descartável (15 verificações)
+npm test        # suíte completa contra SQLite descartável (41 verificações)
 ```
 
 A mesma suíte roda contra um Postgres real descartável:
@@ -55,7 +55,10 @@ linha, edição, pausar/reativar e excluir), limite de 5 produtos do plano
 Grátis, entrega automática
 de código (inclusive com pedidos simultâneos no Postgres), checkout mock,
 webhook liberando o plano Pro, webhook repetido sem efeito duplicado,
-recuperação de senha com e-mail na outbox e `/health`. Backup/restauração
+recuperação de senha com e-mail na outbox, loja pública do vendedor
+(compra sem cadastro via Pix do vendedor, confirmação entregando o código
+uma única vez, token do pedido, isolamento nos pedidos, slug 404) e
+`/health`. Backup/restauração
 de arquivo é testado no modo SQLite; no Postgres, backup é do provedor.
 
 ## Publicar grátis: Vercel + Supabase (passo a passo)
@@ -127,6 +130,25 @@ Solicitação pendente do mesmo plano é reutilizada (não duplica); pedir outro
 plano encerra a pendente anterior. Sem `PIX_KEY`, nada muda (mock). Quando a
 chave real do Asaas entrar, o checkout volta a ser automático sozinho.
 
+## Loja pública do vendedor
+
+Cada loja tem uma página pública em **`/loja/<slug>`** (link visível no
+painel, com copiar/compartilhar no WhatsApp). O vendedor configura a
+**chave Pix da loja** em **Config.** (chave, nome e cidade do recebedor);
+sem isso, a página mostra os produtos, mas a compra fica indisponível.
+
+Fluxo da venda: comprador escolhe o produto, informa nome/e-mail (WhatsApp
+opcional), sem cadastro → pedido `pending` com QR Code + copia-e-cola Pix
+**para a chave do vendedor** (valor sempre do servidor, txid único) → ele
+acompanha em `/pedido/<token>` (token aleatório de 32 bytes, guardado como
+hash) → vendedor confere o Pix na conta e toca em **Confirmar pagamento e
+entregar** no menu **Pedidos**: um código sai do estoque em transação,
+aparece na página do pedido e vai por e-mail (outbox). Cancelar não
+entrega nada; estoque zerado na confirmação dá erro claro sem entregar.
+O código de estoque só é consumido na confirmação, nunca na criação do
+pedido. Na Vercel, os rewrites `/loja/*` e `/pedido/*` caem na função
+(`vercel.json`); slug/token inexistente responde 404 amigável.
+
 ## Ligar o dinheiro de verdade (depois)
 
 1. **Conta no Asaas aprovada**, em nome de recebedor elegível (maior de
@@ -149,14 +171,14 @@ vendedores reais pagarem.
 
 ```
 api/index.js     entrypoint serverless da Vercel (exporta o handler)
-vercel.json      rewrites /api/*, /health, /webhooks/* -> função
+vercel.json      rewrites /api/*, /health, /webhooks/*, /loja/*, /pedido/* -> função
 src/server.js    handler HTTP, API, webhook, regras de plano (listen só local)
 src/db.js        banco: Postgres (DATABASE_URL) ou SQLite local, mesma API
 src/auth.js      senha (scrypt), tokens, slug
 src/asaas.js     cliente Asaas (mock sem chave; sandbox/produção por env)
 src/pix.js       Pix manual: BR Code copia-e-cola, QR SVG, admins
 src/email.js     templates + outbox (+ envio via Resend se configurado)
-public/          telas (cadastro, login, produtos, planos) — CDN na Vercel
+public/          telas (painel, loja pública /loja, pedido /pedido) — CDN na Vercel
 schema.sql       schema Postgres idempotente p/ colar no SQL Editor
 scripts/         backup/restauração do SQLite local (plano B/dev)
 tests/test.js    suíte de ponta a ponta (SQLite ou TEST_DATABASE_URL)

@@ -47,6 +47,9 @@ const SQLITE_SCHEMA = `
     owner_user_id INTEGER NOT NULL REFERENCES users(id),
     name TEXT NOT NULL,
     slug TEXT NOT NULL UNIQUE,
+    pix_key TEXT,
+    pix_receiver_name TEXT,
+    pix_receiver_city TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS memberships (
@@ -119,6 +122,7 @@ const SQLITE_SCHEMA = `
     store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     email TEXT NOT NULL,
+    whatsapp TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(store_id, email)
   );
@@ -130,8 +134,16 @@ const SQLITE_SCHEMA = `
     status TEXT NOT NULL DEFAULT 'paid' CHECK (status IN ('pending','paid','delivered','canceled','refunded')),
     total_cents INTEGER NOT NULL,
     delivered_code TEXT,
+    access_token_hash TEXT UNIQUE,
+    txid TEXT UNIQUE,
+    pix_payload TEXT,
+    paid_at TEXT,
+    delivered_at TEXT,
+    canceled_at TEXT,
+    updated_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);
   CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -205,6 +217,28 @@ function createSqliteDb(dbPath = DB_PATH) {
   if (!productColumns.has('category')) raw.exec("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''");
   if (!productColumns.has('image_data')) raw.exec('ALTER TABLE products ADD COLUMN image_data TEXT');
   if (!productColumns.has('image_url')) raw.exec('ALTER TABLE products ADD COLUMN image_url TEXT');
+  // Migração idempotente para a loja pública: Pix do vendedor em stores,
+  // WhatsApp do comprador e token/txid do pedido público em orders.
+  const addColumn = (table, column, ddl) => {
+    const cols = new Set(raw.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    if (!cols.has(column)) raw.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  addColumn('stores', 'pix_key', 'pix_key TEXT');
+  addColumn('stores', 'pix_receiver_name', 'pix_receiver_name TEXT');
+  addColumn('stores', 'pix_receiver_city', 'pix_receiver_city TEXT');
+  addColumn('customers', 'whatsapp', 'whatsapp TEXT');
+  addColumn('orders', 'access_token_hash', 'access_token_hash TEXT');
+  addColumn('orders', 'txid', 'txid TEXT');
+  addColumn('orders', 'pix_payload', 'pix_payload TEXT');
+  addColumn('orders', 'paid_at', 'paid_at TEXT');
+  addColumn('orders', 'delivered_at', 'delivered_at TEXT');
+  addColumn('orders', 'canceled_at', 'canceled_at TEXT');
+  addColumn('orders', 'updated_at', 'updated_at TEXT');
+  raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token
+    ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid
+    ON orders(txid) WHERE txid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);`);
   const seed = raw.prepare(
     'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES (?,?,?,?,?) ON CONFLICT(code) DO NOTHING');
   for (const plan of PLANS) seed.run(...plan);
@@ -250,8 +284,15 @@ const PG_SCHEMA = `
     owner_user_id bigint NOT NULL REFERENCES users(id),
     name text NOT NULL,
     slug text NOT NULL UNIQUE,
+    pix_key text,
+    pix_receiver_name text,
+    pix_receiver_city text,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  -- Migração idempotente: Pix da loja pública do vendedor.
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -328,6 +369,7 @@ const PG_SCHEMA = `
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name text NOT NULL,
     email text NOT NULL,
+    whatsapp text,
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (store_id, email)
   );
@@ -339,8 +381,27 @@ const PG_SCHEMA = `
     status text NOT NULL DEFAULT 'paid' CHECK (status IN ('pending','paid','delivered','canceled','refunded')),
     total_cents integer NOT NULL,
     delivered_code text,
+    access_token_hash text UNIQUE,
+    txid text UNIQUE,
+    pix_payload text,
+    paid_at timestamptz,
+    delivered_at timestamptz,
+    canceled_at timestamptz,
+    updated_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
   );
+  -- Migração idempotente: compra pública (token do comprador + Pix do vendedor).
+  ALTER TABLE customers ADD COLUMN IF NOT EXISTS whatsapp text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS access_token_hash text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS txid text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS pix_payload text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS canceled_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid ON orders(txid) WHERE txid IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);
   CREATE TABLE IF NOT EXISTS payments (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,

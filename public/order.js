@@ -1,0 +1,103 @@
+'use strict';
+const $ = (s) => document.querySelector(s);
+
+let toastTimer = null;
+const msg = (t, type) => {
+  const el = $('#msg');
+  el.textContent = t || '';
+  el.className = 'toast' + (t ? ' show ' + (type === 'error' ? 'error' : 'success') : '');
+  clearTimeout(toastTimer);
+  if (t) toastTimer = setTimeout(() => { el.className = 'toast'; }, 5200);
+};
+const escapeHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+const brl = (cents) => 'R$ ' + (Number(cents || 0) / 100).toFixed(2).replace('.', ',');
+
+async function api(path, options = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Erro inesperado');
+  return data;
+}
+
+const token = decodeURIComponent(location.pathname.replace(/^\/pedido\//, '').replace(/\/$/, ''));
+const statusInfo = {
+  pending: { icon: '⏳', title: 'Aguardando confirmação do Pix',
+    text: 'Se você já pagou, aguarde a loja conferir o Pix e confirmar. O código aparece aqui automaticamente depois da confirmação — esta página atualiza sozinha.' },
+  paid: { icon: '💚', title: 'Pagamento confirmado',
+    text: 'A loja confirmou seu pagamento. O código aparece aqui assim que a entrega for concluída.' },
+  delivered: { icon: '✅', title: 'Pedido entregue!',
+    text: 'Aqui está o código do seu produto. Guarde ele em um lugar seguro.' },
+  canceled: { icon: '❌', title: 'Pedido cancelado',
+    text: 'Este pedido foi cancelado pela loja. Se você já pagou via Pix, fale com a loja para combinar o reembolso.' },
+  refunded: { icon: '↩️', title: 'Pedido reembolsado',
+    text: 'Este pedido foi reembolsado. Se tiver dúvidas, fale com a loja.' },
+};
+let pollTimer = null;
+
+function renderOrder(o) {
+  const info = statusInfo[o.status] || statusInfo.pending;
+  document.title = `Pedido — ${o.store.name} · LootLoja`;
+  $('#orderTitle').textContent = `${info.icon} ${info.title}`;
+  const back = $('#backToStore');
+  back.hidden = false;
+  back.href = `/loja/${encodeURIComponent(o.store.slug)}`;
+  back.textContent = `Voltar para ${o.store.name}`;
+  $('#orderBody').innerHTML = `
+    <p class="section-sub">${escapeHtml(info.text)}</p>
+    <article class="request-card">
+      <strong>${escapeHtml(o.product.name)} — ${brl(o.totalCents)}</strong>
+      <span>Loja: ${escapeHtml(o.store.name)}</span>
+      <small>Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.createdAt).toLocaleString('pt-BR'))}</small>
+    </article>
+    ${o.status === 'delivered' && o.deliveredCode ? `
+      <div class="delivered-code">
+        <span>Seu código</span>
+        <code>${escapeHtml(o.deliveredCode)}</code>
+        <button type="button" class="btn-primary" id="copyCode">Copiar código</button>
+      </div>` : ''}
+    ${o.status === 'pending' && o.brCode ? `
+      <div class="pix-box">
+        <h3>Pague via Pix — ${brl(o.totalCents)}</h3>
+        <p class="section-sub">Ainda não pagou? Escaneie o QR Code ou copie o código abaixo.</p>
+        <div class="pix-qr">${o.qrSvg || ''}</div>
+        <label>Chave Pix da loja
+          <input readonly value="${escapeHtml(o.pixKey || '')}">
+        </label>
+        <label>Código Pix copia-e-cola
+          <textarea readonly rows="3">${escapeHtml(o.brCode)}</textarea>
+        </label>
+        <button type="button" class="btn-primary" id="copyOrderPix">Copiar código Pix</button>
+        <p class="form-hint">Recebedor: ${escapeHtml(o.receiverName || '')} · Identificação (txid): ${escapeHtml(o.txid || '')}</p>
+      </div>` : ''}`;
+  const copyCode = $('#copyCode');
+  if (copyCode) copyCode.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(o.deliveredCode); msg('Código copiado! 📋'); }
+    catch { msg('Não consegui copiar automaticamente. Selecione o código e copie manualmente.', 'error'); }
+  });
+  const copyPix = $('#copyOrderPix');
+  if (copyPix) copyPix.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(o.brCode); msg('Código Pix copiado! Cole no app do seu banco 📋'); }
+    catch { msg('Não consegui copiar automaticamente. Selecione o código e copie manualmente.', 'error'); }
+  });
+  // Enquanto aguarda, atualiza sozinho para o código aparecer sem recarregar.
+  clearTimeout(pollTimer);
+  if (o.status === 'pending' || o.status === 'paid') {
+    pollTimer = setTimeout(() => loadOrder(true), 10000);
+  }
+}
+
+async function loadOrder(silent = false) {
+  try {
+    const d = await api(`/api/public/orders/${encodeURIComponent(token)}`);
+    renderOrder(d.order);
+    if (!silent) msg('Status atualizado.');
+  } catch (err) {
+    $('#orderTitle').textContent = 'Pedido não encontrado';
+    $('#orderBody').innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`;
+    if (!silent) msg(err.message, 'error');
+  }
+}
+$('#refreshOrder').addEventListener('click', () => loadOrder());
+loadOrder(true);

@@ -48,6 +48,8 @@ function showSection(name) {
     else btn.removeAttribute('aria-current');
   });
   $$('[data-panel]').forEach((sec) => { sec.hidden = sec.dataset.panel !== name; });
+  if (name === 'orders') loadOrders();
+  if (name === 'settings') loadSettings();
 }
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
@@ -333,6 +335,100 @@ async function loadAdminRequests() {
   } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
 }
 
+/* ----- Loja pública: link, pedidos e configurações Pix ----- */
+let storeSettings = null;
+function renderStoreLink() {
+  if (!storeSettings) return;
+  const url = storeSettings.publicUrl || (location.origin + storeSettings.publicPath);
+  const whats = 'https://wa.me/?text=' + encodeURIComponent(
+    `Confira minha loja de games! Produtos com entrega após confirmação do Pix: ${url}`);
+  for (const [input, copyBtn, whatsLink] of [
+    ['#storeLink', '#copyStoreLink', '#whatsStoreLink'],
+    ['#storeLinkSettings', '#copyStoreLinkSettings', '#whatsStoreLinkSettings'],
+  ]) {
+    const el = $(input); if (el) el.value = url;
+    const w = $(whatsLink); if (w) w.href = whats;
+    const btn = $(copyBtn);
+    if (btn && !btn.dataset.bound) {
+      btn.dataset.bound = '1';
+      btn.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(url); msg('Link da loja copiado! Compartilhe com seus clientes 🔗'); }
+        catch { msg('Não consegui copiar automaticamente. Selecione o link e copie manualmente.', 'error'); }
+      });
+    }
+  }
+  const open = $('#openStoreLink'); if (open) open.href = url;
+  const hint = $('#storeLinkHint');
+  if (hint) hint.textContent = storeSettings.pixConfigured
+    ? '✅ Pix configurado: sua loja já pode receber pedidos.'
+    : '⚠️ Falta configurar sua chave Pix em Config. para a loja poder vender.';
+}
+async function loadSettings() {
+  try {
+    const d = await api('/api/store/settings');
+    storeSettings = d.store;
+    const form = $('#settingsForm');
+    form.elements.name.value = d.store.name || '';
+    form.elements.pixKey.value = d.store.pixKey || '';
+    form.elements.pixReceiverName.value = d.store.pixReceiverName || '';
+    form.elements.pixReceiverCity.value = d.store.pixReceiverCity || '';
+    renderStoreLink();
+  } catch { /* painel segue sem configurações carregadas */ }
+}
+$('#settingsForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const d = await api('/api/store/settings', { method: 'PATCH', body: JSON.stringify(formData(e.target)) });
+    storeSettings = d.store;
+    renderStoreLink();
+    msg(d.message);
+    refresh();
+  } catch (err) { msg(err.message, 'error'); }
+});
+
+const orderStatusLabel = {
+  pending: '⏳ Aguardando confirmação do Pix', paid: '💚 Pago',
+  delivered: '✅ Entregue', canceled: '❌ Cancelado', refunded: '↩️ Reembolsado',
+};
+async function loadOrders() {
+  const el = $('#ordersList');
+  try {
+    const { orders } = await api('/api/orders');
+    el.innerHTML = orders.length ? orders.map((o) => `
+      <article class="request-card order-card">
+        <strong>${escapeHtml(o.product_name)} — ${brl(o.total_cents)}</strong>
+        <span>${escapeHtml(orderStatusLabel[o.status] || o.status)}</span>
+        <span>Comprador: ${escapeHtml(o.customer_name || '—')}${o.customer_email ? ` (${escapeHtml(o.customer_email)})` : ''}${o.customer_whatsapp ? ` · WhatsApp ${escapeHtml(o.customer_whatsapp)}` : ''}</span>
+        <small>Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.created_at).toLocaleString('pt-BR'))}</small>
+        ${o.status === 'delivered' && o.delivered_code
+          ? `<small>Código entregue: <code>${escapeHtml(o.delivered_code)}</code></small>` : ''}
+        ${o.status === 'pending' || o.status === 'paid' ? `
+        <div class="row">
+          <button type="button" class="btn-primary" data-order-confirm="${escapeHtml(o.id)}">Confirmar pagamento e entregar</button>
+          <button type="button" class="btn-ghost danger" data-order-cancel="${escapeHtml(o.id)}">Cancelar pedido</button>
+        </div>` : ''}
+      </article>`).join('')
+      : `<div class="empty-state"><span class="empty-icon" aria-hidden="true">🧾</span>
+           <strong>Nenhum pedido ainda</strong>
+           Compartilhe o link da sua loja pública para começar a vender.</div>`;
+    el.querySelectorAll('[data-order-confirm]').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('O Pix já caiu na sua conta? Ao confirmar, um código do estoque é entregue ao comprador na hora.')) return;
+      try {
+        const d = await api(`/api/orders/${btn.dataset.orderConfirm}/confirm`, { method: 'POST', body: '{}' });
+        msg(d.message); loadOrders(); refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+    el.querySelectorAll('[data-order-cancel]').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('Cancelar este pedido? Nenhum código será entregue.')) return;
+      try {
+        const d = await api(`/api/orders/${btn.dataset.orderCancel}/cancel`, { method: 'POST', body: '{}' });
+        msg(d.message); loadOrders();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
+
 async function refresh() {
   try {
     const me = await api('/api/me');
@@ -345,6 +441,8 @@ async function refresh() {
     $('#adminNav').hidden = !me.isAdmin;
     if (me.isAdmin) loadAdminRequests();
     loadMyRequests();
+    loadSettings();
+    loadOrders();
     const { products } = await api('/api/products');
     renderProducts(products);
   } catch {

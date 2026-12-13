@@ -5,8 +5,8 @@
 //   Local / Render (Docker): `node src/server.js` abre a porta (listen) e
 //     serve também os arquivos de public/.
 //   Vercel (serverless): api/index.js importa o `handler` daqui; a Vercel
-//     serve public/ pela CDN e só chama a função para /api/*, /health e
-//     /webhooks/*. Nada é gravado no filesystem — o banco é o Postgres da
+//     serve public/ pela CDN e só chama a função para /api/*, /health,
+//     /webhooks/*, /loja/* e /pedido/*. Nada é gravado no filesystem — o banco é o Postgres da
 //     DATABASE_URL (ver src/db.js).
 const http = require('node:http');
 const fs = require('node:fs');
@@ -105,10 +105,14 @@ async function enforceGrace(storeId) {
 // (não é global) — suficiente para o começo; trocar por algo compartilhado
 // se o abuso aparecer.
 const loginAttempts = new Map();
-function rateLimited(key) {
-  const now = Date.now(); const arr = (loginAttempts.get(key) || []).filter((t) => now - t < 10 * 60 * 1000);
+function rateLimited(key, limit = 20, windowMs = 10 * 60 * 1000) {
+  const now = Date.now(); const arr = (loginAttempts.get(key) || []).filter((t) => now - t < windowMs);
   arr.push(now); loginAttempts.set(key, arr);
-  return arr.length > 20;
+  return arr.length > limit;
+}
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+    || (req.socket && req.socket.remoteAddress) || 'sem-ip';
 }
 
 // ---------- Pix manual (Nubank) ----------
@@ -134,6 +138,45 @@ function publicRequest(r) {
     txid: r.txid, createdAt: r.created_at, decidedAt: r.decided_at,
   };
 }
+
+// ---------- Loja pública do vendedor ----------
+function storePixConfigured(store) {
+  return Boolean(store && store.pix_key && store.pix_receiver_name && store.pix_receiver_city);
+}
+function publicStore(store) {
+  // Nada privado: sem e-mail do dono, sem chave Pix (ela só aparece no
+  // pedido criado, para quem vai pagar).
+  return { name: store.name, slug: store.slug, pixConfigured: storePixConfigured(store) };
+}
+function publicProduct(pr) {
+  return {
+    id: pr.id, name: pr.name, description: pr.description, category: pr.category,
+    imageData: pr.image_data, imageUrl: pr.image_url, priceCents: pr.price_cents,
+    stockAvailable: Number(pr.stock_available) || 0,
+  };
+}
+function orderPixPayload(store, order) {
+  if (!order.pix_payload) return {};
+  return {
+    brCode: order.pix_payload,
+    qrSvg: pix.qrSvg(order.pix_payload),
+    pixKey: store.pix_key,
+    receiverName: store.pix_receiver_name,
+  };
+}
+function publicOrder(order, store, product, { withPix = false } = {}) {
+  return {
+    id: order.id, status: order.status, totalCents: order.total_cents,
+    txid: order.txid, createdAt: order.created_at,
+    deliveredAt: order.delivered_at, canceledAt: order.canceled_at,
+    store: { name: store.name, slug: store.slug },
+    product: { id: product.id, name: product.name },
+    // O código só sai para quem tem o token do pedido E depois da entrega.
+    deliveredCode: order.status === 'delivered' ? order.delivered_code : null,
+    ...(withPix && order.status === 'pending' ? orderPixPayload(store, order) : {}),
+  };
+}
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 
 // ---------- Produtos: validação de imagem/códigos ----------
@@ -267,8 +310,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/auth/login' && method === 'POST') {
     const b = await readBody(req);
     const email = String(b.email || '').trim().toLowerCase(); const password = String(b.password || '');
-    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
-      || (req.socket && req.socket.remoteAddress) || 'sem-ip';
+    const ip = clientIp(req);
     if (rateLimited(`${ip}:${email}`)) return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
     const user = await db.get('SELECT * FROM users WHERE email=?', email);
     if (!user || !verifyPassword(password, user.password_hash)) return fail(res, 401, 'E-mail ou senha incorretos.');
@@ -327,6 +369,91 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, message: 'Senha alterada. Faça login novamente.' });
   }
 
+  // ---------- Loja pública (sem login) ----------
+  const publicStoreMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)$/);
+  if (publicStoreMatch && method === 'GET') {
+    const store = await db.get('SELECT * FROM stores WHERE slug=?', publicStoreMatch[1]);
+    if (!store) return fail(res, 404, 'Loja não encontrada.');
+    const products = await db.all(`SELECT pr.*,
+        (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
+      FROM products pr WHERE pr.store_id=? AND pr.active=TRUE ORDER BY pr.id DESC`, store.id);
+    return sendJson(res, 200, { ok: true, store: publicStore(store), products: products.map(publicProduct) });
+  }
+  const publicOrderCreateMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)\/orders$/);
+  if (publicOrderCreateMatch && method === 'POST') {
+    const store = await db.get('SELECT * FROM stores WHERE slug=?', publicOrderCreateMatch[1]);
+    if (!store) return fail(res, 404, 'Loja não encontrada.');
+    if (!storePixConfigured(store)) {
+      return fail(res, 409, 'Esta loja ainda não configurou o Pix para receber. Volte mais tarde.');
+    }
+    const b = await readBody(req);
+    const buyerName = String(b.name || '').trim().slice(0, 120);
+    const buyerEmail = String(b.email || '').trim().toLowerCase();
+    const buyerWhatsapp = String(b.whatsapp || '').trim().slice(0, 30) || null;
+    if (buyerName.length < 2) return fail(res, 400, 'Informe seu nome.');
+    if (!EMAIL_RE.test(buyerEmail)) return fail(res, 400, 'E-mail inválido.');
+    if (buyerWhatsapp && !/^\+?[\d\s()-]{8,20}$/.test(buyerWhatsapp)) {
+      return fail(res, 400, 'WhatsApp inválido. Use DDD + número.');
+    }
+    // Anti-abuso: poucos pedidos por IP/e-mail em 10 minutos (por instância).
+    if (rateLimited(`order:${clientIp(req)}:${store.slug}`, 10)
+      || rateLimited(`order-email:${buyerEmail}:${store.slug}`, 10)) {
+      return fail(res, 429, 'Muitos pedidos em pouco tempo. Aguarde alguns minutos.');
+    }
+    const product = await db.get(
+      'SELECT * FROM products WHERE id=? AND store_id=? AND active=TRUE', Number(b.productId), store.id);
+    if (!product) return fail(res, 404, 'Produto não encontrado nesta loja.');
+    const stock = Number((await db.get(
+      "SELECT COUNT(*) AS c FROM stock_codes WHERE product_id=? AND store_id=? AND status='available'",
+      product.id, store.id)).c);
+    if (stock <= 0) return fail(res, 409, 'Produto esgotado no momento.');
+    // Valor SEMPRE do servidor (preço do produto); nada do cliente.
+    // O código de estoque NÃO é consumido agora: só na confirmação do Pix.
+    const accessToken = randomToken(); // 32 bytes; no banco vai só o hash
+    const txid = newTxid();
+    const brCode = pix.buildBrCode({
+      key: store.pix_key, receiverName: store.pix_receiver_name,
+      receiverCity: store.pix_receiver_city, amountCents: product.price_cents, txid,
+    });
+    const orderId = await db.transaction(async (tx) => {
+      await tx.run(`INSERT INTO customers(store_id,name,email,whatsapp) VALUES (?,?,?,?)
+        ON CONFLICT(store_id,email) DO UPDATE SET name=excluded.name, whatsapp=excluded.whatsapp`,
+        store.id, buyerName, buyerEmail, buyerWhatsapp);
+      const customer = await tx.get('SELECT id FROM customers WHERE store_id=? AND email=?', store.id, buyerEmail);
+      const info = await tx.run(`INSERT INTO orders
+        (store_id,product_id,customer_id,status,total_cents,access_token_hash,txid,pix_payload,updated_at)
+        VALUES (?,?,?,'pending',?,?,?,?,?) RETURNING id`,
+        store.id, product.id, customer.id, product.price_cents,
+        tokenHash(accessToken), txid, brCode, nowIso());
+      return Number(info.lastInsertRowid);
+    });
+    const order = await db.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, store.id);
+    const trackingUrl = `${APP_URL}/pedido/${accessToken}`;
+    try {
+      await queueEmail(db, { storeId: store.id, to: buyerEmail, template: 'order_created_buyer',
+        data: { name: buyerName, storeName: store.name, productName: product.name,
+          amount: brl(product.price_cents), trackingUrl } });
+      const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', store.id);
+      if (owner) await queueEmail(db, { storeId: store.id, to: owner.email, template: 'order_created_seller',
+        data: { storeName: store.name, productName: product.name, buyerName, buyerEmail,
+          amount: brl(product.price_cents), txid } });
+    } catch (err) { log('error', 'order_created_email_failed', { error: String(err.message || err) }); }
+    await audit(store.id, null, 'public_order_created', { orderId, productId: product.id, txid });
+    return sendJson(res, 201, { ok: true,
+      message: 'Pedido criado! Pague via Pix e aguarde a loja confirmar — o código aparece na página do pedido.',
+      order: publicOrder(order, store, product, { withPix: true }),
+      accessToken, trackingUrl });
+  }
+  const publicOrderMatch = p.match(/^\/api\/public\/orders\/([A-Za-z0-9_-]+)$/);
+  if (publicOrderMatch && method === 'GET') {
+    const order = await db.get('SELECT * FROM orders WHERE access_token_hash=?', tokenHash(publicOrderMatch[1]));
+    if (!order) return fail(res, 404, 'Pedido não encontrado. Confira o link.');
+    const store = await db.get('SELECT * FROM stores WHERE id=?', order.store_id);
+    const product = await db.get('SELECT * FROM products WHERE id=?', order.product_id);
+    return sendJson(res, 200, { ok: true, order: publicOrder(order, store, product, { withPix: true }) });
+  }
+
+
   // ---------- Webhook Asaas (sem login; protegido por token quando configurado) ----------
   if (p === '/webhooks/asaas' && method === 'POST') {
     const expected = process.env.ASAAS_WEBHOOK_TOKEN || '';
@@ -380,7 +507,8 @@ async function handleApi(req, res, url) {
   if (p === '/api/me' && method === 'GET') {
     const sub = await getSubscription(user.store_id);
     return sendJson(res, 200, { ok: true, user: { id: user.id, name: user.name, email: user.email },
-      store: { id: user.store_id, name: user.store_name, slug: user.store_slug },
+      store: { id: user.store_id, name: user.store_name, slug: user.store_slug,
+        publicPath: `/loja/${user.store_slug}` },
       subscription: { plan: sub.plan_code, planName: sub.plan_name, status: sub.status, maxProducts: sub.max_products, currentPeriodEnd: sub.current_period_end },
       paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
@@ -389,6 +517,50 @@ async function handleApi(req, res, url) {
     if (name.length < 2) return fail(res, 400, 'Nome da loja muito curto.');
     await db.run('UPDATE stores SET name=? WHERE id=?', name, user.store_id);
     return sendJson(res, 200, { ok: true, store: { id: user.store_id, name } });
+  }
+  // Configurações da loja pública: Pix do vendedor (recebe direto dele).
+  if (p === '/api/store/settings' && method === 'GET') {
+    const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    return sendJson(res, 200, { ok: true, store: {
+      id: store.id, name: store.name, slug: store.slug,
+      publicPath: `/loja/${store.slug}`, publicUrl: `${APP_URL}/loja/${store.slug}`,
+      pixKey: store.pix_key || '', pixReceiverName: store.pix_receiver_name || '',
+      pixReceiverCity: store.pix_receiver_city || '', pixConfigured: storePixConfigured(store),
+    } });
+  }
+  if (p === '/api/store/settings' && method === 'PATCH') {
+    const b = await readBody(req);
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+    const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    const name = has('name') ? String(b.name || '').trim().slice(0, 120) : store.name;
+    if (name.length < 2) return fail(res, 400, 'Nome da loja muito curto.');
+    let pixKey = store.pix_key; let receiverName = store.pix_receiver_name; let receiverCity = store.pix_receiver_city;
+    if (has('pixKey')) {
+      const v = pix.validatePixKey(b.pixKey);
+      if (v.error) return fail(res, 400, v.error);
+      pixKey = v.key;
+    }
+    if (has('pixReceiverName')) receiverName = String(b.pixReceiverName || '').trim().slice(0, 120) || null;
+    if (has('pixReceiverCity')) receiverCity = String(b.pixReceiverCity || '').trim().slice(0, 80) || null;
+    if (pixKey && (!receiverName || receiverName.length < 2)) {
+      return fail(res, 400, 'Informe o nome do recebedor do Pix (como aparece no banco).');
+    }
+    if (pixKey && (!receiverCity || receiverCity.length < 2)) {
+      return fail(res, 400, 'Informe a cidade do recebedor do Pix.');
+    }
+    if (!pixKey) { receiverName = receiverName || null; receiverCity = receiverCity || null; }
+    await db.run('UPDATE stores SET name=?, pix_key=?, pix_receiver_name=?, pix_receiver_city=? WHERE id=?',
+      name, pixKey, receiverName, receiverCity, user.store_id);
+    const updated = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    await audit(user.store_id, user.id, 'store_settings_updated', { pixConfigured: storePixConfigured(updated) });
+    return sendJson(res, 200, { ok: true,
+      message: storePixConfigured(updated)
+        ? 'Pix da loja salvo! Sua loja pública já pode receber pedidos. 🎉'
+        : 'Configurações salvas. Sem chave Pix, a loja pública mostra os produtos, mas a compra fica indisponível.',
+      store: { id: updated.id, name: updated.name, slug: updated.slug,
+        publicPath: `/loja/${updated.slug}`, publicUrl: `${APP_URL}/loja/${updated.slug}`,
+        pixKey: updated.pix_key || '', pixReceiverName: updated.pix_receiver_name || '',
+        pixReceiverCity: updated.pix_receiver_city || '', pixConfigured: storePixConfigured(updated) } });
   }
 
   // Produtos — SEMPRE filtrados por store_id do usuário logado (isolamento).
@@ -504,8 +676,90 @@ async function handleApi(req, res, url) {
     return sendJson(res, Number(info.changes) ? 201 : 200, { ok: true, customer });
   }
   if (p === '/api/orders' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, orders: await db.all(`SELECT o.*, pr.name AS product_name FROM orders o
-      JOIN products pr ON pr.id=o.product_id WHERE o.store_id=? ORDER BY o.id DESC`, user.store_id) });
+    const rows = await db.all(`SELECT o.id, o.store_id, o.product_id, o.customer_id, o.status,
+        o.total_cents, o.delivered_code, o.txid, o.paid_at, o.delivered_at, o.canceled_at, o.created_at,
+        pr.name AS product_name, c.name AS customer_name, c.email AS customer_email, c.whatsapp AS customer_whatsapp
+      FROM orders o
+      JOIN products pr ON pr.id=o.product_id
+      LEFT JOIN customers c ON c.id=o.customer_id
+      WHERE o.store_id=? ORDER BY o.id DESC LIMIT 100`, user.store_id);
+    return sendJson(res, 200, { ok: true, orders: rows });
+  }
+  // Confirmar pagamento Pix e entregar: consome 1 código em transação.
+  const orderActionMatch = p.match(/^\/api\/orders\/(\d+)\/(confirm|cancel)$/);
+  if (orderActionMatch && method === 'POST') {
+    const orderId = Number(orderActionMatch[1]);
+    const action = orderActionMatch[2];
+    const existing = await db.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, user.store_id);
+    if (!existing) return fail(res, 404, 'Pedido não encontrado na sua loja.');
+    if (existing.status === 'delivered') return fail(res, 409, 'Este pedido já foi entregue.');
+    if (existing.status === 'canceled') return fail(res, 409, 'Este pedido já foi cancelado.');
+    if (action === 'cancel') {
+      const upd = await db.run(`UPDATE orders SET status='canceled', canceled_at=?, updated_at=?
+        WHERE id=? AND store_id=? AND status IN ('pending','paid')`, nowIso(), nowIso(), orderId, user.store_id);
+      if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido não pode mais ser cancelado.');
+      const customer = existing.customer_id
+        ? await db.get('SELECT * FROM customers WHERE id=?', existing.customer_id) : null;
+      const product = await db.get('SELECT * FROM products WHERE id=?', existing.product_id);
+      const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+      if (customer) {
+        try { await queueEmail(db, { storeId: user.store_id, to: customer.email, template: 'order_canceled',
+          data: { name: customer.name, storeName: store.name, productName: product.name } }); }
+        catch (err) { log('error', 'order_canceled_email_failed', { error: String(err.message || err) }); }
+      }
+      await audit(user.store_id, user.id, 'order_canceled', { orderId });
+      return sendJson(res, 200, { ok: true, message: 'Pedido cancelado. Nenhum código foi entregue.' });
+    }
+    // confirm
+    let delivered;
+    try {
+      delivered = await db.transaction(async (tx) => {
+        const order = await tx.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, user.store_id);
+        if (!order || order.status === 'delivered' || order.status === 'canceled') {
+          const err = new Error('pedido-nao-pendente'); err.code = 'ORDER_NOT_PENDING'; throw err;
+        }
+        const lock = db.kind === 'postgres' ? ' FOR UPDATE' : '';
+        const code = await tx.get(
+          `SELECT * FROM stock_codes WHERE product_id=? AND store_id=? AND status='available' ORDER BY id LIMIT 1${lock}`,
+          order.product_id, user.store_id);
+        if (!code) {
+          const err = new Error('sem-estoque'); err.code = 'OUT_OF_STOCK'; throw err;
+        }
+        const upd = await tx.run(`UPDATE orders SET status='delivered', delivered_code=?,
+            paid_at=?, delivered_at=?, updated_at=?
+          WHERE id=? AND store_id=? AND status IN ('pending','paid')`,
+          code.code, nowIso(), nowIso(), nowIso(), orderId, user.store_id);
+        if (Number(upd.changes) === 0) {
+          const err = new Error('pedido-nao-pendente'); err.code = 'ORDER_NOT_PENDING'; throw err;
+        }
+        await tx.run("UPDATE stock_codes SET status='delivered', delivered_order_id=? WHERE id=? AND status='available'",
+          orderId, code.id);
+        return { order, code: code.code };
+      });
+    } catch (err) {
+      if (err.code === 'OUT_OF_STOCK') {
+        return fail(res, 409, 'Estoque zerado: adicione códigos a este produto antes de confirmar. Nada foi entregue.');
+      }
+      if (err.code === 'ORDER_NOT_PENDING') return fail(res, 409, 'Este pedido não está mais pendente.');
+      throw err;
+    }
+    const customer = delivered.order.customer_id
+      ? await db.get('SELECT * FROM customers WHERE id=?', delivered.order.customer_id) : null;
+    const product = await db.get('SELECT * FROM products WHERE id=?', delivered.order.product_id);
+    const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    if (customer) {
+      try { await queueEmail(db, { storeId: user.store_id, to: customer.email, template: 'order_delivered',
+        data: { name: customer.name, storeName: store.name, productName: product.name,
+          code: delivered.code, trackingUrl: `${APP_URL}/loja/${store.slug}` } }); }
+      catch (err) { log('error', 'order_delivered_email_failed', { error: String(err.message || err) }); }
+    }
+    await audit(user.store_id, user.id, 'order_confirmed_delivered', { orderId, txid: delivered.order.txid });
+    const order = await db.get(`SELECT o.id, o.status, o.total_cents, o.delivered_code, o.txid,
+        o.delivered_at, o.created_at, pr.name AS product_name
+      FROM orders o JOIN products pr ON pr.id=o.product_id WHERE o.id=? AND o.store_id=?`,
+      orderId, user.store_id);
+    return sendJson(res, 200, { ok: true,
+      message: 'Pagamento confirmado e código entregue ao comprador! ⚡', order });
   }
   if (p === '/api/orders' && method === 'POST') {
     const b = await readBody(req);
@@ -678,10 +932,28 @@ async function handler(req, res) {
     if (url.pathname.startsWith('/api/') || url.pathname === '/health' || url.pathname.startsWith('/webhooks/')) {
       return await handleApi(req, res, url);
     }
+    // Loja pública e página do pedido: servidas pela função (na Vercel,
+    // rewrites mandam /loja/* e /pedido/* para cá). Slug/token inexistente
+    // responde 404 de verdade, com página amigável.
+    const storePageMatch = url.pathname.match(/^\/loja\/([a-z0-9-]+)\/?$/);
+    const orderPageMatch = url.pathname.match(/^\/pedido\/([A-Za-z0-9_-]+)\/?$/);
+    if (storePageMatch || orderPageMatch) {
+      let found = false;
+      if (storePageMatch) {
+        found = Boolean(await db.get('SELECT id FROM stores WHERE slug=?', storePageMatch[1]));
+      } else {
+        found = Boolean(await db.get('SELECT id FROM orders WHERE access_token_hash=?',
+          tokenHash(orderPageMatch[1])));
+      }
+      const page = storePageMatch ? 'store.html' : 'order.html';
+      const full = path.join(__dirname, '..', 'public', found ? page : 'not-found.html');
+      res.writeHead(found ? 200 : 404, { 'Content-Type': MIME['.html'] });
+      return res.end(fs.readFileSync(full));
+    }
     // Estáticos: na Vercel quem serve é a CDN (public/); este caminho é o
     // do servidor local/Render.
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!['index.html', 'styles.css', 'app.js'].includes(file)) { res.writeHead(404); return res.end('Não encontrado'); }
+    if (!['index.html', 'styles.css', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404); return res.end('Não encontrado'); }
     const full = path.join(__dirname, '..', 'public', file);
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] });
     return res.end(fs.readFileSync(full));
