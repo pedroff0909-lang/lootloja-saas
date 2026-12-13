@@ -108,7 +108,8 @@ async function currentUser(req) {
     SELECT u.id, u.name, u.email, s.id AS store_id, s.name AS store_name, s.slug AS store_slug,
       s.code AS store_code, s.description AS store_description,
       s.logo_data AS store_logo_data, s.logo_url AS store_logo_url,
-      s.verification_status AS store_verification_status, m.role
+      s.verification_status AS store_verification_status,
+      s.protected_enabled AS store_protected_enabled, m.role
     FROM sessions se JOIN users u ON u.id = se.user_id
     JOIN memberships m ON m.user_id = u.id
     JOIN stores s ON s.id = m.store_id
@@ -248,6 +249,74 @@ function publicRequest(r) {
 function storePixConfigured(store) {
   return Boolean(store && store.pix_key && store.pix_receiver_name && store.pix_receiver_city);
 }
+// ---------- Compra protegida (escrow manual, piloto) ----------
+// Loja opt-in: comprador paga Pix para a PLATAFORMA (PIX_KEY/PIX_RECEIVER_*),
+// o admin confirma o recebimento, o código é entregue e o valor fica retido
+// até o comprador confirmar "recebi e funcionou" ou passarem 48h da entrega
+// sem disputa. Aí entra na fila de repasse: vendedor recebe total - comissão.
+// Loja sem opt-in continua exatamente como antes (Pix direto ao vendedor).
+const PROTECTED_RELEASE_HOURS = 48;
+const PROTECTED_PAYOUT_BUSINESS_DAYS = 2;
+function platformFeePercent() {
+  const raw = String(process.env.PLATFORM_FEE_PERCENT ?? '').trim().replace(',', '.');
+  const value = raw === '' ? 10 : Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 50) return 10;
+  return Math.round(value * 100) / 100;
+}
+function protectedFee(totalCents) {
+  const percent = platformFeePercent();
+  const feeCents = Math.round(Number(totalCents) * percent / 100);
+  return { percent, feeCents, sellerNetCents: Number(totalCents) - feeCents };
+}
+function payoutPixConfigured(store) {
+  return Boolean(store && store.payout_pix_key
+    && store.payout_pix_receiver_name && store.payout_pix_receiver_city);
+}
+function protectedEnabled(store) { return isTruthyDb(store && store.protected_enabled); }
+function protectedAvailable(store) {
+  return protectedEnabled(store) && payoutPixConfigured(store) && pix.isConfigured();
+}
+function purchaseAvailable(store) {
+  return protectedAvailable(store) || (!protectedEnabled(store) && storePixConfigured(store));
+}
+const PROTECTED_STATUS_LABELS = {
+  awaiting_platform_confirmation: 'Aguardando confirmação da plataforma',
+  delivered_awaiting_confirmation: 'Entregue — aguardando confirmação do comprador',
+  disputed: 'Em disputa — repasse congelado',
+  release_ready: 'Liberado para repasse',
+  paid_out: 'Repassado ao vendedor',
+  refunded: 'Reembolsado ao comprador',
+  canceled: 'Cancelado pela plataforma',
+};
+function isProtectedOrder(order) { return order && order.payment_mode === 'protected'; }
+// Liberação preguiçosa: sem cron, toda leitura relevante promove quem passou
+// das 48h sem disputa para a fila de repasse. Idempotente pela condição de
+// status no UPDATE; cada transição entra na auditoria.
+async function releaseDueProtectedOrders({ storeId = null, orderId = null } = {}) {
+  const now = nowIso();
+  let sql = `SELECT id, store_id FROM orders
+    WHERE payment_mode='protected'
+      AND protected_status='delivered_awaiting_confirmation'
+      AND release_at IS NOT NULL AND release_at<=?`;
+  const params = [now];
+  if (storeId) { sql += ' AND store_id=?'; params.push(storeId); }
+  if (orderId) { sql += ' AND id=?'; params.push(orderId); }
+  sql += ' ORDER BY id LIMIT 200';
+  const due = await db.all(sql, ...params);
+  let released = 0;
+  for (const row of due) {
+    const upd = await db.run(`UPDATE orders
+      SET protected_status='release_ready', released_at=?, updated_at=?
+      WHERE id=? AND payment_mode='protected'
+        AND protected_status='delivered_awaiting_confirmation'`, now, now, row.id);
+    if (Number(upd.changes)) {
+      released++;
+      await audit(row.store_id, null, 'protected_order_auto_released',
+        { orderId: row.id, afterHours: PROTECTED_RELEASE_HOURS });
+    }
+  }
+  return released;
+}
 const isTruthyDb = (v) => v === true || v === 1 || v === '1' || v === 'true';
 // Destaques por plano EFETIVO (vencido vale o limite do Grátis).
 const FEATURED_LIMITS = { gratis: 1, pro: 5, loja: null };
@@ -274,7 +343,10 @@ function publicStore(store) {
   return { name: store.name, slug: store.slug, description: store.description || '',
     logoData: store.logo_data || null, logoUrl: store.logo_url || null,
     verified: store.verification_status === 'verified',
-    pixConfigured: storePixConfigured(store) };
+    pixConfigured: purchaseAvailable(store),
+    directPixConfigured: storePixConfigured(store),
+    protectedPurchase: protectedAvailable(store),
+    protectedEnabled: protectedEnabled(store) };
 }
 function publicProduct(pr) {
   const promo = promoState(pr);
@@ -331,11 +403,17 @@ function startOfTodaySaoPaulo(now = new Date()) {
 }
 function orderPixPayload(store, order) {
   if (!order.pix_payload) return {};
+  if (isProtectedOrder(order)) {
+    const c = pix.config();
+    return { brCode: order.pix_payload, qrSvg: pix.qrSvg(order.pix_payload),
+      pixKey: c.key, receiverName: c.receiverName, receiver: 'platform' };
+  }
   return {
     brCode: order.pix_payload,
     qrSvg: pix.qrSvg(order.pix_payload),
     pixKey: store.pix_key,
     receiverName: store.pix_receiver_name,
+    receiver: 'store',
   };
 }
 function publicOrder(order, store, product, { withPix = false } = {}) {
@@ -346,7 +424,21 @@ function publicOrder(order, store, product, { withPix = false } = {}) {
     store: { name: store.name, slug: store.slug },
     product: { id: product.id, name: product.name },
     // O código só sai para quem tem o token do pedido E depois da entrega.
-    deliveredCode: order.status === 'delivered' ? order.delivered_code : null,
+    deliveredCode: order.status === 'delivered' && order.delivered_code ? order.delivered_code : null,
+    paymentMode: order.payment_mode || 'direct',
+    protected: isProtectedOrder(order) ? {
+      status: order.protected_status,
+      statusLabel: PROTECTED_STATUS_LABELS[order.protected_status] || order.protected_status,
+      releaseAt: order.release_at, releasedAt: order.released_at,
+      buyerConfirmedAt: order.buyer_confirmed_at,
+      disputeOpenedAt: order.dispute_opened_at,
+      disputeDecision: order.dispute_decision,
+      canConfirm: order.protected_status === 'delivered_awaiting_confirmation',
+      canDispute: order.protected_status === 'delivered_awaiting_confirmation',
+      releaseHours: PROTECTED_RELEASE_HOURS,
+      payoutBusinessDays: PROTECTED_PAYOUT_BUSINESS_DAYS,
+      note: 'Compra protegida (piloto manual): o LootLoja retém o valor até você confirmar que recebeu e funcionou, ou até 48h após a entrega sem disputa.',
+    } : null,
     ...(withPix && order.status === 'pending' ? orderPixPayload(store, order) : {}),
   };
 }
@@ -575,6 +667,29 @@ async function recordActivation(tx, { storeId, planCode, previousPlanCode, days,
 }
 function likePattern(term) {
   return `%${String(term).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+function storeSettingsPayload(store) {
+  return {
+    id: store.id, name: store.name, slug: store.slug, code: store.code,
+    publicPath: `/loja/${store.slug}`, publicUrl: `${APP_URL}/loja/${store.slug}`,
+    pixKey: store.pix_key || '', pixReceiverName: store.pix_receiver_name || '',
+    pixReceiverCity: store.pix_receiver_city || '', pixConfigured: storePixConfigured(store),
+    description: store.description || '', logoData: store.logo_data || null,
+    logoUrl: store.logo_url || null,
+    verificationStatus: store.verification_status || 'none',
+    verified: store.verification_status === 'verified',
+    protectedEnabled: protectedEnabled(store),
+    payoutPixKey: store.payout_pix_key || '',
+    payoutPixReceiverName: store.payout_pix_receiver_name || '',
+    payoutPixReceiverCity: store.payout_pix_receiver_city || '',
+    payoutPixConfigured: payoutPixConfigured(store),
+    protectedAvailable: protectedAvailable(store),
+    platformPixConfigured: pix.isConfigured(),
+    platformFeePercent: platformFeePercent(),
+    protectedReleaseHours: PROTECTED_RELEASE_HOURS,
+    protectedPayoutBusinessDays: PROTECTED_PAYOUT_BUSINESS_DAYS,
+  };
 }
 
 // ---------- Chat vendedor <-> comprador ----------
@@ -864,7 +979,11 @@ async function handleApi(req, res, url) {
   if (publicOrderCreateMatch && method === 'POST') {
     const store = await db.get('SELECT * FROM stores WHERE slug=?', publicOrderCreateMatch[1]);
     if (!store) return fail(res, 404, 'Loja não encontrada.');
-    if (!storePixConfigured(store)) {
+    const protectedOrder = protectedEnabled(store);
+    if (protectedOrder && !protectedAvailable(store)) {
+      return fail(res, 409, 'A compra protegida desta loja ainda não está pronta para receber. Volte mais tarde.');
+    }
+    if (!protectedOrder && !storePixConfigured(store)) {
       return fail(res, 409, 'Esta loja ainda não configurou o Pix para receber. Volte mais tarde.');
     }
     const b = await readBody(req);
@@ -895,7 +1014,15 @@ async function handleApi(req, res, url) {
     const amountCents = promoState(product).effectivePriceCents;
     const accessToken = randomToken(); // 32 bytes; no banco vai só o hash
     const txid = newTxid();
-    const brCode = pix.buildBrCode({
+    // Protegido: Pix vai para a plataforma e comissão/líquido são calculados
+    // e congelados no servidor. Direto: Pix vai para a loja, como sempre.
+    const fee = protectedOrder ? protectedFee(amountCents)
+      : { percent: null, feeCents: null, sellerNetCents: null };
+    const platformPix = pix.config();
+    const brCode = pix.buildBrCode(protectedOrder ? {
+      key: platformPix.key, receiverName: platformPix.receiverName,
+      receiverCity: platformPix.receiverCity, amountCents, txid,
+    } : {
       key: store.pix_key, receiverName: store.pix_receiver_name,
       receiverCity: store.pix_receiver_city, amountCents, txid,
     });
@@ -905,36 +1032,129 @@ async function handleApi(req, res, url) {
         store.id, buyerName, buyerEmail, buyerWhatsapp);
       const customer = await tx.get('SELECT id FROM customers WHERE store_id=? AND email=?', store.id, buyerEmail);
       const info = await tx.run(`INSERT INTO orders
-        (store_id,product_id,customer_id,status,total_cents,access_token_hash,txid,pix_payload,updated_at)
-        VALUES (?,?,?,'pending',?,?,?,?,?) RETURNING id`,
+        (store_id,product_id,customer_id,status,total_cents,access_token_hash,txid,pix_payload,updated_at,
+         payment_mode,protected_status,platform_fee_percent,platform_fee_cents,seller_net_cents,
+         payout_pix_key,payout_pix_receiver_name,payout_pix_receiver_city)
+        VALUES (?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
         store.id, product.id, customer.id, amountCents,
-        tokenHash(accessToken), txid, brCode, nowIso());
+        tokenHash(accessToken), txid, brCode, nowIso(),
+        protectedOrder ? 'protected' : 'direct',
+        protectedOrder ? 'awaiting_platform_confirmation' : null,
+        fee.percent, fee.feeCents, fee.sellerNetCents,
+        protectedOrder ? store.payout_pix_key : null,
+        protectedOrder ? store.payout_pix_receiver_name : null,
+        protectedOrder ? store.payout_pix_receiver_city : null);
       return Number(info.lastInsertRowid);
     });
     const order = await db.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, store.id);
     const trackingUrl = `${APP_URL}/pedido/${accessToken}`;
     try {
-      await queueEmail(db, { storeId: store.id, to: buyerEmail, template: 'order_created_buyer',
+      await queueEmail(db, { storeId: store.id, to: buyerEmail,
+        template: protectedOrder ? 'protected_order_created_buyer' : 'order_created_buyer',
         data: { name: buyerName, storeName: store.name, productName: product.name,
           amount: brl(amountCents), trackingUrl } });
       const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', store.id);
-      if (owner) await queueEmail(db, { storeId: store.id, to: owner.email, template: 'order_created_seller',
+      if (owner) await queueEmail(db, { storeId: store.id, to: owner.email,
+        template: protectedOrder ? 'protected_order_created_seller' : 'order_created_seller',
         data: { storeName: store.name, productName: product.name, buyerName, buyerEmail,
-          amount: brl(amountCents), txid } });
+          amount: brl(amountCents), txid,
+          fee: brl(fee.feeCents || 0), net: brl(fee.sellerNetCents || 0),
+          feePercent: fee.percent } });
     } catch (err) { log('error', 'order_created_email_failed', { error: String(err.message || err) }); }
-    await audit(store.id, null, 'public_order_created', { orderId, productId: product.id, txid });
+    await audit(store.id, null,
+      protectedOrder ? 'protected_order_created' : 'public_order_created',
+      { orderId, productId: product.id, txid, paymentMode: protectedOrder ? 'protected' : 'direct',
+        totalCents: amountCents, feeCents: fee.feeCents, sellerNetCents: fee.sellerNetCents });
     return sendJson(res, 201, { ok: true,
-      message: 'Pedido criado! Pague via Pix e aguarde a loja confirmar — o código aparece na página do pedido.',
+      message: protectedOrder
+        ? 'Pedido protegido criado! Pague o Pix para o LootLoja: o valor fica retido, o código é entregue após a confirmação da plataforma e o vendedor só recebe depois da sua confirmação (ou 48h sem disputa).'
+        : 'Pedido criado! Pague via Pix e aguarde a loja confirmar — o código aparece na página do pedido.',
       order: publicOrder(order, store, product, { withPix: true }),
       accessToken, trackingUrl });
   }
   const publicOrderMatch = p.match(/^\/api\/public\/orders\/([A-Za-z0-9_-]+)$/);
   if (publicOrderMatch && method === 'GET') {
-    const order = await db.get('SELECT * FROM orders WHERE access_token_hash=?', tokenHash(publicOrderMatch[1]));
+    let order = await db.get('SELECT * FROM orders WHERE access_token_hash=?', tokenHash(publicOrderMatch[1]));
     if (!order) return fail(res, 404, 'Pedido não encontrado. Confira o link.');
+    if (isProtectedOrder(order)) {
+      await releaseDueProtectedOrders({ orderId: order.id });
+      order = await db.get('SELECT * FROM orders WHERE id=?', order.id);
+    }
     const store = await db.get('SELECT * FROM stores WHERE id=?', order.store_id);
     const product = await db.get('SELECT * FROM products WHERE id=?', order.product_id);
     return sendJson(res, 200, { ok: true, order: publicOrder(order, store, product, { withPix: true }) });
+  }
+  // Comprador confirma recebimento ou abre disputa (só com o token do pedido).
+  const buyerProtectedMatch = p.match(/^\/api\/public\/orders\/([A-Za-z0-9_-]+)\/(confirm-receipt|dispute)$/);
+  if (buyerProtectedMatch && method === 'POST') {
+    let order = await db.get('SELECT * FROM orders WHERE access_token_hash=?',
+      tokenHash(buyerProtectedMatch[1]));
+    if (!order) return fail(res, 404, 'Pedido não encontrado. Confira o link.');
+    if (!isProtectedOrder(order)) {
+      return fail(res, 409, 'Este pedido não é de compra protegida.');
+    }
+    if (await dbRateLimited(`protected-buyer:${order.id}`, 20, 10)) {
+      return fail(res, 429, 'Muitas ações em pouco tempo. Aguarde alguns minutos.');
+    }
+    await releaseDueProtectedOrders({ orderId: order.id });
+    order = await db.get('SELECT * FROM orders WHERE id=?', order.id);
+    const action = buyerProtectedMatch[2];
+    const store = await db.get('SELECT * FROM stores WHERE id=?', order.store_id);
+    const product = await db.get('SELECT * FROM products WHERE id=?', order.product_id);
+    if (action === 'confirm-receipt') {
+      if (['release_ready', 'paid_out'].includes(order.protected_status)) {
+        return sendJson(res, 200, { ok: true, duplicate: true,
+          message: 'Recebimento já confirmado. O repasse ao vendedor já está liberado.',
+          order: publicOrder(order, store, product, { withPix: true }) });
+      }
+      if (order.protected_status !== 'delivered_awaiting_confirmation') {
+        return fail(res, 409, 'Ainda não dá para confirmar: o código precisa ser entregue primeiro (e sem disputa aberta).');
+      }
+      const now = nowIso();
+      const upd = await db.run(`UPDATE orders SET protected_status='release_ready',
+          buyer_confirmed_at=?, released_at=?, updated_at=?
+        WHERE id=? AND payment_mode='protected'
+          AND protected_status='delivered_awaiting_confirmation'`, now, now, now, order.id);
+      if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+      await audit(order.store_id, null, 'protected_buyer_confirmed', { orderId: order.id });
+      const fresh = await db.get('SELECT * FROM orders WHERE id=?', order.id);
+      return sendJson(res, 200, { ok: true, duplicate: false,
+        message: 'Recebimento confirmado! O valor foi liberado para repasse ao vendedor. ✅',
+        order: publicOrder(fresh, store, product, { withPix: true }) });
+    }
+    // dispute
+    const b = await readBody(req);
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível abrir a disputa. Tente novamente.');
+    if (order.protected_status === 'disputed') {
+      return sendJson(res, 200, { ok: true, duplicate: true,
+        message: 'Disputa já aberta. O repasse está congelado até a análise da plataforma.',
+        order: publicOrder(order, store, product, { withPix: true }) });
+    }
+    if (order.protected_status !== 'delivered_awaiting_confirmation') {
+      return fail(res, 409, 'A disputa só pode ser aberta após a entrega e antes da liberação do repasse.');
+    }
+    const reason = String(b.reason || '').trim().slice(0, 1000);
+    if (reason.length < 10) {
+      return fail(res, 400, 'Conte o problema com pelo menos 10 caracteres para abrir a disputa.');
+    }
+    let refundPixKey = null;
+    if (String(b.refundPixKey || '').trim()) {
+      const v = pix.validatePixKey(b.refundPixKey);
+      if (v.error) return fail(res, 400, `Chave Pix para reembolso inválida. ${v.error}`);
+      refundPixKey = v.key;
+    }
+    const now = nowIso();
+    const upd = await db.run(`UPDATE orders SET protected_status='disputed',
+        dispute_reason=?, dispute_refund_pix_key=?, dispute_opened_at=?, updated_at=?
+      WHERE id=? AND payment_mode='protected'
+        AND protected_status='delivered_awaiting_confirmation'`,
+      reason, refundPixKey, now, now, order.id);
+    if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+    await audit(order.store_id, null, 'protected_dispute_opened', { orderId: order.id });
+    const fresh = await db.get('SELECT * FROM orders WHERE id=?', order.id);
+    return sendJson(res, 201, { ok: true, duplicate: false,
+      message: 'Disputa aberta. O repasse ao vendedor foi congelado e a plataforma vai analisar.',
+      order: publicOrder(fresh, store, product, { withPix: true }) });
   }
 
 
@@ -1118,7 +1338,9 @@ async function handleApi(req, res, url) {
         description: user.store_description || '',
         logoData: user.store_logo_data || null, logoUrl: user.store_logo_url || null,
         verificationStatus: user.store_verification_status || 'none',
-        verified: user.store_verification_status === 'verified' },
+        verified: user.store_verification_status === 'verified',
+        protectedEnabled: isTruthyDb(user.store_protected_enabled),
+        platformFeePercent: platformFeePercent() },
       subscription: publicSubscription(sub),
       featuredLimit: featuredLimit(sub.effective_plan_code),
       suppliersAccess: sub.effective_plan_code === 'loja',
@@ -1137,16 +1359,7 @@ async function handleApi(req, res, url) {
   // Configurações da loja pública: Pix do vendedor (recebe direto dele).
   if (p === '/api/store/settings' && method === 'GET') {
     const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
-    return sendJson(res, 200, { ok: true, store: {
-      id: store.id, name: store.name, slug: store.slug, code: store.code,
-      publicPath: `/loja/${store.slug}`, publicUrl: `${APP_URL}/loja/${store.slug}`,
-      pixKey: store.pix_key || '', pixReceiverName: store.pix_receiver_name || '',
-      pixReceiverCity: store.pix_receiver_city || '', pixConfigured: storePixConfigured(store),
-      description: store.description || '', logoData: store.logo_data || null,
-      logoUrl: store.logo_url || null,
-      verificationStatus: store.verification_status || 'none',
-      verified: store.verification_status === 'verified',
-    } });
+    return sendJson(res, 200, { ok: true, store: storeSettingsPayload(store) });
   }
   if (p === '/api/store/settings' && method === 'PATCH') {
     const b = await readBody(req);
@@ -1169,22 +1382,51 @@ async function handleApi(req, res, url) {
       return fail(res, 400, 'Informe a cidade do recebedor do Pix.');
     }
     if (!pixKey) { receiverName = receiverName || null; receiverCity = receiverCity || null; }
-    await db.run('UPDATE stores SET name=?, pix_key=?, pix_receiver_name=?, pix_receiver_city=? WHERE id=?',
-      name, pixKey, receiverName, receiverCity, user.store_id);
+    // Compra protegida: opt-in + Pix de repasse (onde a plataforma devolve
+    // o líquido). Ativar exige repasse completo; a comissão é mostrada antes.
+    let protectedOn = protectedEnabled(store);
+    let payoutKey = store.payout_pix_key;
+    let payoutName = store.payout_pix_receiver_name;
+    let payoutCity = store.payout_pix_receiver_city;
+    if (has('payoutPixKey')) {
+      const v = pix.validatePixKey(b.payoutPixKey);
+      if (v.error) return fail(res, 400, v.error);
+      payoutKey = v.key;
+    }
+    if (has('payoutPixReceiverName')) payoutName = String(b.payoutPixReceiverName || '').trim().slice(0, 120) || null;
+    if (has('payoutPixReceiverCity')) payoutCity = String(b.payoutPixReceiverCity || '').trim().slice(0, 80) || null;
+    if (has('protectedEnabled')) {
+      protectedOn = b.protectedEnabled === true || b.protectedEnabled === 1
+        || b.protectedEnabled === 'true' || b.protectedEnabled === 'on';
+    }
+    if (payoutKey && (!payoutName || payoutName.length < 2)) {
+      return fail(res, 400, 'Informe o nome do recebedor do Pix de repasse (como aparece no banco).');
+    }
+    if (payoutKey && (!payoutCity || payoutCity.length < 2)) {
+      return fail(res, 400, 'Informe a cidade do recebedor do Pix de repasse.');
+    }
+    if (protectedOn && !(payoutKey && payoutName && payoutCity)) {
+      return fail(res, 400, 'Para ativar a compra protegida, cadastre a chave Pix de repasse completa (chave, nome e cidade).');
+    }
+    await db.run(`UPDATE stores SET name=?, pix_key=?, pix_receiver_name=?, pix_receiver_city=?,
+        protected_enabled=?, payout_pix_key=?, payout_pix_receiver_name=?, payout_pix_receiver_city=?
+      WHERE id=?`,
+      name, pixKey, receiverName, receiverCity,
+      protectedOn ? true : false, payoutKey, payoutName, payoutCity, user.store_id);
     const updated = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
-    await audit(user.store_id, user.id, 'store_settings_updated', { pixConfigured: storePixConfigured(updated) });
+    await audit(user.store_id, user.id, 'store_settings_updated',
+      { pixConfigured: storePixConfigured(updated), protectedEnabled: protectedEnabled(updated),
+        payoutPixConfigured: payoutPixConfigured(updated) });
+    const feePct = platformFeePercent();
     return sendJson(res, 200, { ok: true,
-      message: storePixConfigured(updated)
-        ? 'Pix da loja salvo! Sua loja pública já pode receber pedidos. 🎉'
-        : 'Configurações salvas. Sem chave Pix, a loja pública mostra os produtos, mas a compra fica indisponível.',
-      store: { id: updated.id, name: updated.name, slug: updated.slug, code: updated.code,
-        publicPath: `/loja/${updated.slug}`, publicUrl: `${APP_URL}/loja/${updated.slug}`,
-        pixKey: updated.pix_key || '', pixReceiverName: updated.pix_receiver_name || '',
-        pixReceiverCity: updated.pix_receiver_city || '', pixConfigured: storePixConfigured(updated),
-        description: updated.description || '', logoData: updated.logo_data || null,
-        logoUrl: updated.logo_url || null,
-        verificationStatus: updated.verification_status || 'none',
-        verified: updated.verification_status === 'verified' } });
+      message: protectedEnabled(updated)
+        ? (protectedAvailable(updated)
+          ? `Compra protegida ativada! 🛡️ O comprador paga para o LootLoja, você recebe o líquido após a liberação, com comissão de ${feePct}% por venda protegida.`
+          : 'Compra protegida salva, mas ainda falta a plataforma configurar o Pix dela para as vendas protegidas abrirem.')
+        : (storePixConfigured(updated)
+          ? 'Pix da loja salvo! Sua loja pública já pode receber pedidos. 🎉'
+          : 'Configurações salvas. Sem chave Pix, a loja pública mostra os produtos, mas a compra fica indisponível.'),
+      store: storeSettingsPayload(updated) });
   }
 
   // Meu perfil: nome, logo/foto, descrição pública e selo de verificação.
@@ -1258,9 +1500,10 @@ async function handleApi(req, res, url) {
       message: 'Solicitação enviada! A equipe analisa e, se aprovar, sua loja ganha o selo ✓ de verificada.' });
   }
 
-  // Minha carteira: só pedidos entregues contam como venda. O dinheiro cai
-  // direto no Pix do vendedor — o LootLoja não segura saldo nenhum.
+  // Minha carteira: vendas diretas caem no Pix do vendedor; na compra
+  // protegida o valor fica retido na plataforma até liberar/repassar.
   if (p === '/api/wallet' && method === 'GET') {
+    await releaseDueProtectedOrders({ storeId: user.store_id });
     const delivered = await db.all(`SELECT total_cents, delivered_at, paid_at, created_at
       FROM orders WHERE store_id=? AND status='delivered'`, user.store_id);
     const now = new Date();
@@ -1271,7 +1514,22 @@ async function handleApi(req, res, url) {
     }, 0);
     const totalCents = delivered.reduce((acc, o) => acc + Number(o.total_cents), 0);
     const pending = await db.get(`SELECT COUNT(*) AS c, COALESCE(SUM(total_cents),0) AS total
-      FROM orders WHERE store_id=? AND status IN ('pending','paid')`, user.store_id);
+      FROM orders WHERE store_id=? AND status IN ('pending','paid')
+        AND COALESCE(payment_mode,'direct')='direct'`, user.store_id);
+    const protectedRows = await db.all(`SELECT protected_status,
+        COUNT(*) AS c, COALESCE(SUM(total_cents),0) AS gross,
+        COALESCE(SUM(seller_net_cents),0) AS net,
+        COALESCE(SUM(platform_fee_cents),0) AS fees
+      FROM orders WHERE store_id=? AND payment_mode='protected'
+      GROUP BY protected_status`, user.store_id);
+    const prot = {};
+    for (const r of protectedRows) prot[r.protected_status] = {
+      count: Number(r.c) || 0, grossCents: Number(r.gross) || 0,
+      netCents: Number(r.net) || 0, feeCents: Number(r.fees) || 0 };
+    const protSum = (statuses, field) => statuses.reduce(
+      (acc, st) => acc + ((prot[st] && prot[st][field]) || 0), 0);
+    const heldStatuses = ['awaiting_platform_confirmation',
+      'delivered_awaiting_confirmation', 'disputed'];
     return sendJson(res, 200, { ok: true, wallet: {
       totalSoldCents: totalCents, salesCount: delivered.length,
       todayCents: sumSince(startToday),
@@ -1279,12 +1537,30 @@ async function handleApi(req, res, url) {
       last30DaysCents: sumSince(now.getTime() - 30 * 86400000),
       pendingCount: Number(pending.c) || 0, pendingCents: Number(pending.total) || 0,
       averageTicketCents: delivered.length ? Math.round(totalCents / delivered.length) : 0,
-      note: 'O dinheiro das vendas cai direto na sua chave Pix. O LootLoja não segura saldo: esta carteira é só o resumo das suas vendas confirmadas.',
+      protected: {
+        enabled: isTruthyDb(user.store_protected_enabled),
+        feePercent: platformFeePercent(),
+        awaitingCount: protSum(heldStatuses, 'count'),
+        awaitingNetCents: protSum(heldStatuses, 'netCents'),
+        awaitingGrossCents: protSum(heldStatuses, 'grossCents'),
+        disputedCount: protSum(['disputed'], 'count'),
+        releaseReadyCount: protSum(['release_ready'], 'count'),
+        releaseReadyNetCents: protSum(['release_ready'], 'netCents'),
+        paidOutCount: protSum(['paid_out'], 'count'),
+        paidOutNetCents: protSum(['paid_out'], 'netCents'),
+        feesPaidCents: protSum(['paid_out'], 'feeCents'),
+        feesPendingCents: protSum(['release_ready'], 'feeCents'),
+        refundedCount: protSum(['refunded'], 'count'),
+      },
+      note: 'Vendas comuns caem direto na sua chave Pix. Na compra protegida, o LootLoja retém o valor até a liberação e repassa o líquido (total menos comissão) para sua chave Pix de repasse.',
     } });
   }
   // Minhas vendas: só concluídas (entregues), mais recentes primeiro.
   if (p === '/api/sales' && method === 'GET') {
+    await releaseDueProtectedOrders({ storeId: user.store_id });
     const rows = await db.all(`SELECT o.id, o.total_cents, o.delivered_at, o.paid_at, o.created_at,
+        o.payment_mode, o.protected_status, o.platform_fee_percent,
+        o.platform_fee_cents, o.seller_net_cents, o.release_at, o.payout_at,
         pr.name AS product_name, c.name AS customer_name, c.email AS customer_email
       FROM orders o JOIN products pr ON pr.id=o.product_id
       LEFT JOIN customers c ON c.id=o.customer_id
@@ -1293,6 +1569,12 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, sales: rows.map((o) => ({
       id: o.id, productName: o.product_name, customerName: o.customer_name,
       customerEmail: o.customer_email, totalCents: o.total_cents,
+      paymentMode: o.payment_mode || 'direct',
+      protectedStatus: o.protected_status || null,
+      protectedStatusLabel: o.protected_status
+        ? (PROTECTED_STATUS_LABELS[o.protected_status] || o.protected_status) : null,
+      feePercent: o.platform_fee_percent, feeCents: o.platform_fee_cents,
+      sellerNetCents: o.seller_net_cents, releaseAt: o.release_at, payoutAt: o.payout_at,
       soldAt: o.delivered_at || o.paid_at || o.created_at })) });
   }
 
@@ -1341,7 +1623,9 @@ async function handleApi(req, res, url) {
       configured: Boolean(support.whatsapp || support.email),
       faq: [
         { q: 'Como recebo o dinheiro das vendas?',
-          a: 'Direto na sua chave Pix configurada em Conta. O LootLoja não fica com o valor nem cobra comissão.' },
+          a: 'Na venda comum, direto na sua chave Pix. Na compra protegida (opt-in em Conta > Pix da loja), o comprador paga para o LootLoja, o valor fica retido até a confirmação do comprador ou 48h sem disputa, e você recebe o líquido já descontada a comissão da plataforma.' },
+        { q: 'O que é a compra protegida?',
+          a: `Piloto manual: a plataforma confirma o Pix, entrega o código e retém o valor. Sem disputa, libera em até ${PROTECTED_RELEASE_HOURS}h da entrega (ou antes, se o comprador confirmar) e o repasse é feito em até ${PROTECTED_PAYOUT_BUSINESS_DAYS} dias úteis após a liberação. Comissão atual: ${platformFeePercent()}% só nas vendas protegidas.` },
         { q: 'Como ativo ou renovo meu plano?',
           a: 'Em Planos, pague via Pix e envie o comprovante informando o código da sua loja. A liberação é manual após a conferência.' },
         { q: 'O comprador pagou. E agora?',
@@ -1602,14 +1886,22 @@ async function handleApi(req, res, url) {
     return sendJson(res, Number(info.changes) ? 201 : 200, { ok: true, customer });
   }
   if (p === '/api/orders' && method === 'GET') {
+    await releaseDueProtectedOrders({ storeId: user.store_id });
     const rows = await db.all(`SELECT o.id, o.store_id, o.product_id, o.customer_id, o.status,
         o.total_cents, o.delivered_code, o.txid, o.paid_at, o.delivered_at, o.canceled_at, o.created_at,
+        o.payment_mode, o.protected_status, o.platform_fee_percent, o.platform_fee_cents,
+        o.seller_net_cents, o.release_at, o.released_at, o.payout_at, o.buyer_confirmed_at,
+        o.dispute_opened_at,
         pr.name AS product_name, c.name AS customer_name, c.email AS customer_email, c.whatsapp AS customer_whatsapp
       FROM orders o
       JOIN products pr ON pr.id=o.product_id
       LEFT JOIN customers c ON c.id=o.customer_id
       WHERE o.store_id=? ORDER BY o.id DESC LIMIT 100`, user.store_id);
-    return sendJson(res, 200, { ok: true, orders: rows });
+    return sendJson(res, 200, { ok: true, orders: rows.map((o) => ({
+      ...o,
+      protected_status_label: o.protected_status
+        ? (PROTECTED_STATUS_LABELS[o.protected_status] || o.protected_status) : null,
+    })) });
   }
   // Confirmar pagamento Pix e entregar: consome 1 código em transação.
   const orderActionMatch = p.match(/^\/api\/orders\/(\d+)\/(confirm|cancel)$/);
@@ -1618,6 +1910,9 @@ async function handleApi(req, res, url) {
     const action = orderActionMatch[2];
     const existing = await db.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, user.store_id);
     if (!existing) return fail(res, 404, 'Pedido não encontrado na sua loja.');
+    if (isProtectedOrder(existing)) {
+      return fail(res, 409, 'Pedido de compra protegida: quem confirma o pagamento e libera o repasse é a plataforma, não a loja.');
+    }
     if (existing.status === 'delivered') return fail(res, 409, 'Este pedido já foi entregue.');
     if (existing.status === 'canceled') return fail(res, 409, 'Este pedido já foi cancelado.');
     if (action === 'cancel') {
@@ -2036,6 +2331,261 @@ async function handleApi(req, res, url) {
         ? `Plano ${plan.name} ${outcome.renewed ? 'renovado' : 'ativado'} para ${outcome.store.name} (${outcome.store.code}) por ${days} dia(s), até ${new Date(outcome.newPeriodEnd).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}.`
         : `${outcome.store.name} (${outcome.store.code}) voltou para o plano Grátis.`,
       store: updated });
+  }
+
+
+  // ---------- Admin: compra protegida (filas de confirmação/repasse/disputa) ----------
+  // Só ADMIN_EMAILS confirma pagamento, marca repasse/reembolso e decide
+  // disputa. Valores sempre do servidor (congelados na criação do pedido).
+  const formatProtectedAdminOrder = (o) => ({
+    id: o.id, storeId: o.store_id, storeName: o.store_name, storeSlug: o.store_slug,
+    storeCode: o.store_code, productName: o.product_name,
+    buyerName: o.customer_name, buyerEmail: o.customer_email,
+    buyerWhatsapp: o.customer_whatsapp,
+    status: o.status, protectedStatus: o.protected_status,
+    protectedStatusLabel: PROTECTED_STATUS_LABELS[o.protected_status] || o.protected_status,
+    totalCents: o.total_cents, feePercent: o.platform_fee_percent,
+    feeCents: o.platform_fee_cents, sellerNetCents: o.seller_net_cents,
+    txid: o.txid, createdAt: o.created_at, deliveredAt: o.delivered_at,
+    releaseAt: o.release_at, releasedAt: o.released_at, payoutAt: o.payout_at,
+    buyerConfirmedAt: o.buyer_confirmed_at,
+    payoutPixKey: o.payout_pix_key, payoutPixReceiverName: o.payout_pix_receiver_name,
+    payoutPixReceiverCity: o.payout_pix_receiver_city,
+    disputeReason: o.dispute_reason, disputeRefundPixKey: o.dispute_refund_pix_key,
+    disputeOpenedAt: o.dispute_opened_at, disputeDecision: o.dispute_decision,
+  });
+  const PROTECTED_ADMIN_SELECT = `SELECT o.*, s.name AS store_name, s.slug AS store_slug,
+      s.code AS store_code, pr.name AS product_name,
+      c.name AS customer_name, c.email AS customer_email, c.whatsapp AS customer_whatsapp
+    FROM orders o
+    JOIN stores s ON s.id=o.store_id
+    JOIN products pr ON pr.id=o.product_id
+    LEFT JOIN customers c ON c.id=o.customer_id
+    WHERE o.payment_mode='protected'`;
+  if (p === '/api/admin/protected-orders' && method === 'GET') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ver a compra protegida.');
+    if (await dbRateLimited(`admin-protected:${user.id}`, 120, 10)) {
+      return fail(res, 429, 'Muitas consultas. Aguarde alguns minutos.');
+    }
+    await releaseDueProtectedOrders();
+    const rows = await db.all(`${PROTECTED_ADMIN_SELECT} ORDER BY o.id DESC LIMIT 300`);
+    const byStatus = (status) => rows.filter((o) => o.protected_status === status)
+      .map(formatProtectedAdminOrder);
+    const sum = (statuses, field) => rows
+      .filter((o) => statuses.includes(o.protected_status))
+      .reduce((acc, o) => acc + (Number(o[field]) || 0), 0);
+    const held = ['awaiting_platform_confirmation', 'delivered_awaiting_confirmation', 'disputed'];
+    return sendJson(res, 200, { ok: true,
+      feePercent: platformFeePercent(),
+      releaseHours: PROTECTED_RELEASE_HOURS,
+      payoutBusinessDays: PROTECTED_PAYOUT_BUSINESS_DAYS,
+      totals: {
+        heldGrossCents: sum(held, 'total_cents'),
+        heldNetCents: sum(held, 'seller_net_cents'),
+        heldCount: rows.filter((o) => held.includes(o.protected_status)).length,
+        toPayoutNetCents: sum(['release_ready'], 'seller_net_cents'),
+        toPayoutCount: rows.filter((o) => o.protected_status === 'release_ready').length,
+        feesToCollectCents: sum(['release_ready'], 'platform_fee_cents'),
+        feesCollectedCents: sum(['paid_out'], 'platform_fee_cents'),
+        paidOutNetCents: sum(['paid_out'], 'seller_net_cents'),
+        refundedGrossCents: sum(['refunded'], 'total_cents'),
+        disputedCount: rows.filter((o) => o.protected_status === 'disputed').length,
+      },
+      queues: {
+        awaitingConfirmation: byStatus('awaiting_platform_confirmation'),
+        awaitingBuyer: byStatus('delivered_awaiting_confirmation'),
+        disputes: byStatus('disputed'),
+        releaseReady: byStatus('release_ready'),
+        recentCompleted: rows
+          .filter((o) => ['paid_out', 'refunded', 'canceled'].includes(o.protected_status))
+          .slice(0, 30).map(formatProtectedAdminOrder),
+      } });
+  }
+  const protectedAdminMatch = p.match(
+    /^\/api\/admin\/protected-orders\/(\d+)\/(confirm-payment|reject-payment|mark-payout|refund|resolve-dispute)$/);
+  if (protectedAdminMatch && method === 'POST') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem operar a compra protegida.');
+    if (await dbRateLimited(`admin-protected-action:${user.id}`, 120, 10)) {
+      return fail(res, 429, 'Muitas ações em pouco tempo. Aguarde alguns minutos.');
+    }
+    const orderId = Number(protectedAdminMatch[1]);
+    const action = protectedAdminMatch[2];
+    await releaseDueProtectedOrders({ orderId });
+    const existing = await db.get(
+      "SELECT * FROM orders WHERE id=? AND payment_mode='protected'", orderId);
+    if (!existing) return fail(res, 404, 'Pedido protegido não encontrado.');
+    const now = nowIso();
+    const freshOrder = async () => {
+      const row = await db.get(`${PROTECTED_ADMIN_SELECT} AND o.id=?`, orderId);
+      return row ? formatProtectedAdminOrder(row) : null;
+    };
+    const notify = async (template, data) => {
+      try {
+        const customer = existing.customer_id
+          ? await db.get('SELECT * FROM customers WHERE id=?', existing.customer_id) : null;
+        const store = await db.get('SELECT * FROM stores WHERE id=?', existing.store_id);
+        const product = await db.get('SELECT * FROM products WHERE id=?', existing.product_id);
+        const owner = await db.get(
+          'SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?',
+          existing.store_id);
+        const base = { storeName: store.name, productName: product.name,
+          amount: brl(existing.total_cents), net: brl(existing.seller_net_cents || 0),
+          fee: brl(existing.platform_fee_cents || 0), ...data };
+        if (customer) await queueEmail(db, { storeId: existing.store_id, to: customer.email,
+          template: `${template}_buyer`, data: { name: customer.name, ...base } });
+        if (owner) await queueEmail(db, { storeId: existing.store_id, to: owner.email,
+          template: `${template}_seller`, data: base });
+      } catch (err) { log('error', 'protected_email_failed', { error: String(err.message || err) }); }
+    };
+
+    if (action === 'confirm-payment') {
+      if (['delivered_awaiting_confirmation', 'disputed', 'release_ready', 'paid_out']
+        .includes(existing.protected_status)) {
+        return sendJson(res, 200, { ok: true, duplicate: true,
+          message: 'Pagamento já confirmado antes. Nenhum código novo foi entregue.',
+          order: await freshOrder() });
+      }
+      if (existing.protected_status !== 'awaiting_platform_confirmation') {
+        return fail(res, 409, 'Este pedido não está aguardando confirmação da plataforma.');
+      }
+      let deliveredCode;
+      try {
+        deliveredCode = await db.transaction(async (tx) => {
+          const order = await tx.get(
+            "SELECT * FROM orders WHERE id=? AND payment_mode='protected'", orderId);
+          if (!order || order.protected_status !== 'awaiting_platform_confirmation') {
+            const err = new Error('nao-aguardando'); err.code = 'NOT_AWAITING'; throw err;
+          }
+          const lock = db.kind === 'postgres' ? ' FOR UPDATE' : '';
+          const code = await tx.get(
+            `SELECT * FROM stock_codes WHERE product_id=? AND store_id=? AND status='available' ORDER BY id LIMIT 1${lock}`,
+            order.product_id, order.store_id);
+          if (!code) { const err = new Error('sem-estoque'); err.code = 'OUT_OF_STOCK'; throw err; }
+          const releaseAt = new Date(Date.now() + PROTECTED_RELEASE_HOURS * 3600000).toISOString();
+          const upd = await tx.run(`UPDATE orders SET status='delivered', delivered_code=?,
+              paid_at=?, delivered_at=?, platform_confirmed_at=?, platform_confirmed_by=?,
+              protected_status='delivered_awaiting_confirmation', release_at=?, updated_at=?
+            WHERE id=? AND payment_mode='protected'
+              AND protected_status='awaiting_platform_confirmation'`,
+            code.code, now, now, now, user.email, releaseAt, now, orderId);
+          if (Number(upd.changes) === 0) {
+            const err = new Error('nao-aguardando'); err.code = 'NOT_AWAITING'; throw err;
+          }
+          await tx.run("UPDATE stock_codes SET status='delivered', delivered_order_id=? WHERE id=? AND status='available'",
+            orderId, code.id);
+          await audit(order.store_id, user.id, 'protected_payment_confirmed_delivered',
+            { orderId, txid: order.txid, releaseAt }, tx);
+          return code.code;
+        });
+      } catch (err) {
+        if (err.code === 'OUT_OF_STOCK') {
+          return fail(res, 409, 'Estoque zerado: o código não foi entregue e o pedido continua aguardando. Peça estoque à loja ou reembolse o comprador.');
+        }
+        if (err.code === 'NOT_AWAITING') return fail(res, 409, 'Este pedido não está mais aguardando confirmação.');
+        throw err;
+      }
+      void deliveredCode;
+      await notify('protected_delivered', {});
+      return sendJson(res, 200, { ok: true, duplicate: false,
+        message: `Pagamento confirmado e código entregue! Valor retido por até ${PROTECTED_RELEASE_HOURS}h ou até o comprador confirmar.`,
+        order: await freshOrder() });
+    }
+    if (action === 'reject-payment') {
+      if (existing.protected_status === 'canceled') {
+        return sendJson(res, 200, { ok: true, duplicate: true,
+          message: 'Pedido já estava cancelado.', order: await freshOrder() });
+      }
+      if (existing.protected_status !== 'awaiting_platform_confirmation') {
+        return fail(res, 409, 'Só dá para recusar/cancelar antes da confirmação do pagamento.');
+      }
+      const upd = await db.run(`UPDATE orders SET status='canceled', canceled_at=?,
+          protected_status='canceled', updated_at=?
+        WHERE id=? AND payment_mode='protected'
+          AND protected_status='awaiting_platform_confirmation'`, now, now, orderId);
+      if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+      await audit(existing.store_id, user.id, 'protected_payment_rejected_canceled',
+        { orderId, txid: existing.txid });
+      await notify('protected_canceled', {});
+      return sendJson(res, 200, { ok: true, duplicate: false,
+        message: 'Pedido protegido cancelado. Nenhum código foi entregue.',
+        order: await freshOrder() });
+    }
+    if (action === 'mark-payout') {
+      if (existing.protected_status === 'paid_out') {
+        return sendJson(res, 200, { ok: true, duplicate: true,
+          message: 'Repasse já marcado antes. Nada foi duplicado.', order: await freshOrder() });
+      }
+      if (existing.protected_status !== 'release_ready') {
+        return fail(res, 409, 'Este pedido ainda não está liberado para repasse.');
+      }
+      const upd = await db.run(`UPDATE orders SET protected_status='paid_out',
+          payout_at=?, payout_by=?, updated_at=?
+        WHERE id=? AND payment_mode='protected' AND protected_status='release_ready'`,
+        now, user.email, now, orderId);
+      if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+      await audit(existing.store_id, user.id, 'protected_payout_marked',
+        { orderId, sellerNetCents: existing.seller_net_cents, feeCents: existing.platform_fee_cents });
+      await notify('protected_paid_out', {});
+      return sendJson(res, 200, { ok: true, duplicate: false,
+        message: `Repasse de ${brl(existing.seller_net_cents || 0)} marcado como feito. Comissão retida: ${brl(existing.platform_fee_cents || 0)}.`,
+        order: await freshOrder() });
+    }
+    if (action === 'refund' || action === 'resolve-dispute') {
+      const b = await readBody(req);
+      const decision = action === 'refund' ? 'refund' : String(b.decision || '');
+      if (!['refund', 'release'].includes(decision)) {
+        return fail(res, 400, 'Decisão inválida: use refund (reembolsar comprador) ou release (liberar repasse).');
+      }
+      if (action === 'resolve-dispute' && existing.protected_status !== 'disputed') {
+        if (existing.dispute_decision === decision
+          && ['release_ready', 'paid_out', 'refunded'].includes(existing.protected_status)) {
+          return sendJson(res, 200, { ok: true, duplicate: true,
+            message: 'Disputa já decidida antes. Nada foi duplicado.', order: await freshOrder() });
+        }
+        return fail(res, 409, 'Este pedido não está em disputa.');
+      }
+      if (action === 'refund' && existing.protected_status === 'refunded') {
+        return sendJson(res, 200, { ok: true, duplicate: true,
+          message: 'Reembolso já marcado antes. Nada foi duplicado.', order: await freshOrder() });
+      }
+      if (action === 'refund'
+        && !['awaiting_platform_confirmation', 'delivered_awaiting_confirmation', 'disputed']
+          .includes(existing.protected_status)) {
+        return fail(res, 409, 'Este pedido não pode mais ser reembolsado por aqui (já liberado/repassado/cancelado).');
+      }
+      if (decision === 'release') {
+        const upd = await db.run(`UPDATE orders SET protected_status='release_ready',
+            released_at=?, dispute_decided_at=?, dispute_decided_by=?,
+            dispute_decision='release', updated_at=?
+          WHERE id=? AND payment_mode='protected' AND protected_status='disputed'`,
+          now, now, user.email, now, orderId);
+        if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+        await audit(existing.store_id, user.id, 'protected_dispute_resolved_release', { orderId });
+        await notify('protected_dispute_release', {});
+        return sendJson(res, 200, { ok: true, duplicate: false,
+          message: 'Disputa decidida a favor da loja: valor liberado para repasse.',
+          order: await freshOrder() });
+      }
+      const fromStatuses = action === 'resolve-dispute'
+        ? "protected_status='disputed'"
+        : "protected_status IN ('awaiting_platform_confirmation','delivered_awaiting_confirmation','disputed')";
+      const upd = await db.run(`UPDATE orders SET status='refunded',
+          protected_status='refunded', refunded_at=?, refunded_by=?,
+          dispute_decided_at=CASE WHEN dispute_opened_at IS NULL THEN dispute_decided_at ELSE ? END,
+          dispute_decided_by=CASE WHEN dispute_opened_at IS NULL THEN dispute_decided_by ELSE ? END,
+          dispute_decision=CASE WHEN dispute_opened_at IS NULL THEN dispute_decision ELSE 'refund' END,
+          updated_at=?
+        WHERE id=? AND payment_mode='protected' AND ${fromStatuses}`,
+        now, user.email, now, user.email, now, orderId);
+      if (Number(upd.changes) === 0) return fail(res, 409, 'Este pedido mudou de estado. Atualize a página.');
+      await audit(existing.store_id, user.id,
+        action === 'resolve-dispute' ? 'protected_dispute_resolved_refund' : 'protected_refunded',
+        { orderId, totalCents: existing.total_cents });
+      await notify('protected_refunded', {});
+      return sendJson(res, 200, { ok: true, duplicate: false,
+        message: `Reembolso de ${brl(existing.total_cents)} marcado. Confira se o Pix de volta ao comprador foi feito.`,
+        order: await freshOrder() });
+    }
   }
 
   if (p === '/api/subscription/cancel' && method === 'POST') {

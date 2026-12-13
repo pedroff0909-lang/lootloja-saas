@@ -108,6 +108,7 @@ function productCard(p) {
         ${stock > 0
           ? `<span class="chip stock-chip">⚡ ${stock} em estoque</span>`
           : '<span class="chip paused-chip">Esgotado</span>'}
+        ${storeInfo.protectedPurchase ? '<span class="chip featured-chip">🛡️ Compra protegida</span>' : ''}
         ${Number(p.viewsCount) ? `<span class="chip">👁 ${escapeHtml(p.viewsCount)}</span>` : ''}
       </div>
       ${p.description ? `<p class="product-desc">${escapeHtml(p.description)}</p>` : ''}
@@ -200,7 +201,9 @@ function startCheckout(productId) {
   selectedProduct = productsCache.find((p) => String(p.id) === String(productId));
   if (!selectedProduct) return;
   $('#checkoutTitle').textContent = `Comprar: ${selectedProduct.name}`;
-  $('#checkoutSub').textContent = `${brl(selectedProduct.priceCents)} · pagamento via Pix direto para ${storeInfo.name}.`;
+  $('#checkoutSub').textContent = storeInfo.protectedPurchase
+    ? `${brl(selectedProduct.priceCents)} · 🛡️ compra protegida: você paga para o LootLoja, o valor fica retido até confirmar que funcionou (ou 48h sem disputa) e só depois o vendedor recebe.`
+    : `${brl(selectedProduct.priceCents)} · pagamento via Pix direto para ${storeInfo.name}.`;
   $('#orderPixBox').innerHTML = '';
   $('#checkoutForm').hidden = false;
   $('#checkoutBox').hidden = false;
@@ -233,7 +236,7 @@ $('#checkoutForm').addEventListener('submit', async (e) => {
     });
     form.hidden = true;
     const o = d.order;
-    analytics.capture('order_created', {
+    analytics.capture(o.paymentMode === 'protected' ? 'protected_order_created' : 'order_created', {
       store_slug: slug, product_id: selectedProduct.id, order_id: o.id,
       total_cents: o.totalCents, status: o.status,
     });
@@ -241,11 +244,13 @@ $('#checkoutForm').addEventListener('submit', async (e) => {
     $('#orderPixBox').innerHTML = `
       <div class="pix-box">
         <h3>Pague via Pix — ${brl(o.totalCents)}</h3>
-        <p class="section-sub">Escaneie o QR Code ou copie o código abaixo. O pagamento vai direto para a loja
+        <p class="section-sub">${o.paymentMode === 'protected'
+          ? `Escaneie o QR Code ou copie o código abaixo. 🛡️ <strong>Compra protegida:</strong> o pagamento vai para o <strong>LootLoja</strong> e fica retido. A plataforma confirma, entrega o código e o vendedor só recebe depois que você confirmar que funcionou (ou 48h sem disputa).`
+          : `Escaneie o QR Code ou copie o código abaixo. O pagamento vai direto para a loja
           <strong>${escapeHtml(o.store.name)}</strong>. Assim que a loja confirmar que o Pix caiu, o código do produto
-          aparece na página do seu pedido.</p>
+          aparece na página do seu pedido.`}</p>
         <div class="pix-qr">${o.qrSvg || ''}</div>
-        <label>Chave Pix da loja
+        <label>${o.paymentMode === 'protected' ? 'Chave Pix do LootLoja (compra protegida)' : 'Chave Pix da loja'}
           <input readonly value="${escapeHtml(o.pixKey || '')}">
         </label>
         <label>Código Pix copia-e-cola
@@ -288,6 +293,8 @@ async function loadStore() {
     }
     saveFavorites();
     $('#pixWarning').hidden = storeInfo.pixConfigured;
+    const protectedWarning = $('#protectedInfo');
+    if (protectedWarning) protectedWarning.hidden = !storeInfo.protectedPurchase;
     analytics.capture('store_viewed', {
       store_slug: storeInfo.slug, product_count: productsCache.length,
       pix_configured: storeInfo.pixConfigured,

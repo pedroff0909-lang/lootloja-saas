@@ -262,7 +262,7 @@
 
       <div class="panel-section" data-panel="wallet" hidden>
         <h2>Minha carteira</h2>
-        <p class="section-sub">Resumo das suas vendas confirmadas. O dinheiro cai <strong>direto na sua chave Pix</strong> — o LootLoja não segura saldo nem cobra comissão.</p>
+        <p class="section-sub">Resumo das suas vendas. Venda comum cai <strong>direto na sua chave Pix</strong>. Na <strong>compra protegida</strong>, o LootLoja retém o valor até a liberação e repassa o líquido (total menos comissão).</p>
         <div class="stat-grid wallet-grid">
           <article class="stat-card"><span class="stat-icon" aria-hidden="true">💰</span>
             <p><strong id="walletTotal">R$ 0,00</strong></p><span class="stat-note">Total vendido</span></article>
@@ -277,6 +277,18 @@
           <article class="stat-card"><span class="stat-icon" aria-hidden="true">🧾</span>
             <p><strong id="walletTicket">R$ 0,00</strong></p><span class="stat-note" id="walletTicketNote">Ticket médio</span></article>
         </div>
+        <h3 class="subsection-title">🛡️ Compra protegida</h3>
+        <p class="section-sub" id="walletProtectedNote">Ative em Conta → Pix da loja para vender com o valor retido pela plataforma até a confirmação do comprador.</p>
+        <div class="stat-grid wallet-grid">
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">🔒</span>
+            <p><strong id="walletProtectedAwaiting">R$ 0,00</strong></p><span class="stat-note" id="walletProtectedAwaitingNote">A receber (retido aguardando)</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">🔓</span>
+            <p><strong id="walletProtectedReady">R$ 0,00</strong></p><span class="stat-note" id="walletProtectedReadyNote">Liberado para repasse</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">💚</span>
+            <p><strong id="walletProtectedPaid">R$ 0,00</strong></p><span class="stat-note" id="walletProtectedPaidNote">Já repassado para você</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">🧾</span>
+            <p><strong id="walletProtectedFees">R$ 0,00</strong></p><span class="stat-note">Comissões pagas (só venda protegida)</span></article>
+        </div>
         <h3 class="subsection-title">Minhas vendas</h3>
         <p class="section-sub">Vendas concluídas e entregues, mais recentes primeiro.</p>
         <div id="salesList" class="orders-list"></div>
@@ -284,7 +296,7 @@
 
       <div class="panel-section" data-panel="plans" hidden>
         <h2>Planos</h2>
-        <p class="section-sub">Sem comissão sobre vendas. Cancele quando quiser.</p>
+        <p class="section-sub">Sem comissão nas vendas comuns. Na compra protegida opcional, a plataforma retém o valor e cobra comissão só dessa venda. Cancele quando quiser.</p>
         <p id="planStatusPlans" class="plan-status-banner" role="status"></p>
         <div class="plan-grid">
           <article class="price-card" data-plan-card="gratis">
@@ -336,7 +348,7 @@
       </div>
       <div class="panel-section" data-panel="orders" hidden>
         <h2>Pedidos</h2>
-        <p class="section-sub">Quando o Pix do comprador cair na sua conta, toque em <strong>Confirmar pagamento e entregar</strong> — um código sai do estoque e aparece para o comprador na hora.</p>
+        <p class="section-sub">Venda comum: quando o Pix cair na sua conta, toque em <strong>Confirmar pagamento e entregar</strong>. Pedido <strong>🛡️ protegido</strong>: quem confirma e libera o repasse é a plataforma — você só acompanha o status aqui.</p>
         <div id="ordersList" class="orders-list"></div>
       </div>
 
@@ -401,7 +413,7 @@
         </div>
 
         <div data-account-panel="pix" hidden>
-          <p class="section-sub">Configure a chave Pix que recebe as vendas da sua loja pública. O dinheiro cai direto na sua conta — o LootLoja não fica com nada.</p>
+          <p class="section-sub">Venda comum: o Pix cai direto na sua conta. <strong>Compra protegida</strong> (opcional): o comprador paga para o LootLoja, o valor fica retido até ele confirmar que funcionou (ou 48h sem disputa) e você recebe o líquido na chave Pix de repasse.</p>
           <form id="settingsForm" class="product-form">
             <label>Nome da loja
               <input name="name" maxlength="120" required>
@@ -418,7 +430,28 @@
               </label>
             </div>
             <p class="form-hint stock-hint">Sem chave Pix, sua loja pública mostra os produtos, mas a compra fica indisponível. Confira a chave com cuidado: pagamento enviado para chave errada não volta.</p>
-            <button class="btn-primary">Salvar Pix da loja</button>
+            <fieldset class="protected-fieldset">
+              <legend>🛡️ Compra protegida (piloto manual)</legend>
+              <p class="form-hint" id="protectedFeeHint">Comissão da plataforma: calculada sobre cada venda protegida e descontada do repasse. O comprador paga o preço do produto; você recebe o líquido.</p>
+              <label class="check-label">
+                <input type="checkbox" name="protectedEnabled" id="protectedEnabled">
+                Ativar compra protegida nesta loja
+              </label>
+              <label>Chave Pix de repasse (onde você recebe o líquido)
+                <input name="payoutPixKey" placeholder="E-mail, CPF, CNPJ, celular +55… ou chave aleatória" maxlength="77" autocomplete="off">
+              </label>
+              <div class="form-row">
+                <label>Nome do recebedor do repasse
+                  <input name="payoutPixReceiverName" placeholder="Como aparece no banco" maxlength="120">
+                </label>
+                <label>Cidade do recebedor do repasse
+                  <input name="payoutPixReceiverCity" placeholder="Ex.: São Paulo" maxlength="80">
+                </label>
+              </div>
+              <p class="form-hint">Como funciona: comprador paga para o LootLoja → plataforma confirma e entrega o código → valor retido por até 48h ou até o comprador confirmar → repasse do líquido em até 2 dias úteis após a liberação. Se abrir disputa, o repasse congela até a análise.</p>
+              <p class="form-hint" id="protectedPlatformHint"></p>
+            </fieldset>
+            <button class="btn-primary">Salvar Pix e compra protegida</button>
           </form>
           <article class="store-link-card store-code-card">
             <h3>🏷️ Código da sua loja</h3>
@@ -469,6 +502,7 @@
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="stores">🏪 Lojas e planos</button>
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="verifications">✓ Verificações</button>
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="reports">🚩 Denúncias</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="protected">🛡️ Repasses / Protegida</button>
         </div>
 
         <div data-admin-panel="approvals">
@@ -484,6 +518,12 @@
         <div data-admin-panel="reports" hidden>
           <p class="section-sub">Denúncias de conversas feitas por compradores. Analise a loja e resolva quando tiver tratado o caso.</p>
           <div id="adminChatReports" class="admin-requests"></div>
+        </div>
+
+        <div data-admin-panel="protected" hidden>
+          <p class="section-sub">Piloto manual da compra protegida: confira o Pix que caiu na conta da plataforma (valor e txid) antes de confirmar. Confirmar entrega o código e retém o valor por até 48h ou até o comprador confirmar. Repasse só depois de liberado, para a chave Pix de repasse da loja, já descontada a comissão.</p>
+          <div id="adminProtectedSummary" class="admin-summary" aria-live="polite"></div>
+          <div id="adminProtected" class="admin-requests"></div>
         </div>
 
         <div data-admin-panel="stores" hidden>

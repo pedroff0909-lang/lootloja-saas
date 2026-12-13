@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS users (
     description text NOT NULL DEFAULT '',
     verification_status text NOT NULL DEFAULT 'none'
       CHECK (verification_status IN ('none','pending','verified','rejected')),
+    protected_enabled boolean NOT NULL DEFAULT false,
+    payout_pix_key text,
+    payout_pix_receiver_name text,
+    payout_pix_receiver_city text,
     created_at timestamptz NOT NULL DEFAULT now()
   );
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
@@ -56,6 +60,11 @@ CREATE TABLE IF NOT EXISTS users (
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS verification_status text NOT NULL DEFAULT 'none';
+  -- Compra protegida (escrow manual): opt-in + Pix de repasse do vendedor.
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS protected_enabled boolean NOT NULL DEFAULT false;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_key text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_receiver_name text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_receiver_city text;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -160,6 +169,33 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS views_count integer NOT NULL DEFAU
     delivered_at timestamptz,
     canceled_at timestamptz,
     updated_at timestamptz,
+    payment_mode text NOT NULL DEFAULT 'direct'
+      CHECK (payment_mode IN ('direct','protected')),
+    protected_status text
+      CHECK (protected_status IS NULL OR protected_status IN
+        ('awaiting_platform_confirmation','delivered_awaiting_confirmation',
+         'disputed','release_ready','paid_out','refunded','canceled')),
+    platform_fee_percent double precision,
+    platform_fee_cents integer,
+    seller_net_cents integer,
+    payout_pix_key text,
+    payout_pix_receiver_name text,
+    payout_pix_receiver_city text,
+    platform_confirmed_at timestamptz,
+    platform_confirmed_by text,
+    buyer_confirmed_at timestamptz,
+    release_at timestamptz,
+    released_at timestamptz,
+    payout_at timestamptz,
+    payout_by text,
+    refunded_at timestamptz,
+    refunded_by text,
+    dispute_reason text,
+    dispute_refund_pix_key text,
+    dispute_opened_at timestamptz,
+    dispute_decided_at timestamptz,
+    dispute_decided_by text,
+    dispute_decision text CHECK (dispute_decision IS NULL OR dispute_decision IN ('refund','release')),
     created_at timestamptz NOT NULL DEFAULT now()
   );
   ALTER TABLE customers ADD COLUMN IF NOT EXISTS whatsapp text;
@@ -170,6 +206,31 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS views_count integer NOT NULL DEFAU
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS canceled_at timestamptz;
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+  -- Compra protegida: colunas em orders/stores (ambas já com RLS abaixo).
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_mode text NOT NULL DEFAULT 'direct';
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS protected_status text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_fee_percent double precision;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_fee_cents integer;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS seller_net_cents integer;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_key text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_receiver_name text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_receiver_city text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_confirmed_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_confirmed_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_confirmed_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS release_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS released_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_reason text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_refund_pix_key text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_opened_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decided_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decided_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decision text;
+  CREATE INDEX IF NOT EXISTS idx_orders_protected ON orders(payment_mode, protected_status, release_at);
   CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid ON orders(txid) WHERE txid IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);

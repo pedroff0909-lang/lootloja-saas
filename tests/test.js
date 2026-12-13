@@ -155,6 +155,24 @@ async function setPromoEndByProductId(productId, iso) {
   } finally { sqlite.close(); }
 }
 
+// Força o release_at de um pedido protegido (simula as 48h passarem).
+async function setProtectedReleaseAt(orderId, iso) {
+  if (process.env.TEST_DATABASE_URL) {
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query('UPDATE orders SET release_at=$1 WHERE id=$2', [iso, orderId]);
+    } finally { await client.end(); }
+    return;
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(dbPath);
+  try {
+    sqlite.prepare('UPDATE orders SET release_at=? WHERE id=?').run(iso, orderId);
+  } finally { sqlite.close(); }
+}
+
 const run = Date.now().toString(36);
 const ANA = `ana-${run}@teste.com`; const BETO = `beto-${run}@teste.com`; const CLIENTE = `cliente-${run}@teste.com`;
 
@@ -712,7 +730,7 @@ async function main() {
         NODE_ENV: 'test', ASAAS_API_KEY: '', PIX_KEY: 'chave-pix-ficticia@teste.com',
         PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN, APP_URL: APP_URL_TESTE,
         POSTHOG_KEY: 'phc_chave_ficticia_de_teste', POSTHOG_HOST: 'https://eu.i.posthog.com/',
-        SUPPORT_WHATSAPP: '5534999999999', SUPPORT_EMAIL: 'suporte@teste.com' },
+        SUPPORT_WHATSAPP: '5534999999999', SUPPORT_EMAIL: 'suporte@teste.com', PLATFORM_FEE_PERCENT: '10' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     try {
@@ -1138,7 +1156,7 @@ async function main() {
       assert.strictEqual(r.data.wallet.salesCount, 2);
       assert.strictEqual(r.data.wallet.averageTicketCents, 1250);
       assert.strictEqual(r.data.wallet.pendingCount, 0);
-      assert.match(r.data.wallet.note, /não segura saldo/);
+      assert.match(r.data.wallet.note, /compra protegida.*retém o valor/i);
       r = await elisa('/api/sales');
       assert.strictEqual(r.data.sales.length, 2);
       assert.strictEqual(r.data.sales[0].totalCents, 1000, 'vendas mais recentes primeiro');
@@ -1392,6 +1410,168 @@ async function main() {
       assert.ok(!appJsSuppliers.includes('nuuvem.com') && !storeJsChat.includes('nuuvem.com'),
         'lista de fornecedores não está no front público');
       ok('rate limit do chat, máscaras e lista de fornecedores só no servidor');
+
+
+      // ---------- Compra protegida (escrow manual) ----------
+      r = await elisa('/api/products', post({ name: 'Gift Card Protegido', priceCents: 10000,
+        codes: 'PROT-1\nPROT-2\nPROT-3\nPROT-4' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const protectedProduct = r.data.product;
+      r = await elisa('/api/store/settings', { method: 'PATCH',
+        body: JSON.stringify({ protectedEnabled: true }) });
+      assert.strictEqual(r.status, 400, 'ativar sem Pix de repasse é recusado');
+      r = await elisa('/api/store/settings', { method: 'PATCH', body: JSON.stringify({
+        protectedEnabled: true, payoutPixKey: `repasse-${run}@teste.com`,
+        payoutPixReceiverName: 'Elisa Repasse', payoutPixReceiverCity: 'Sao Paulo' }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.store.protectedEnabled, true);
+      assert.strictEqual(r.data.store.protectedAvailable, true);
+      assert.strictEqual(r.data.store.platformFeePercent, 10, 'comissão configurável por env');
+      r = await publico(`/api/public/stores/${elisaSlug}`);
+      assert.strictEqual(r.data.store.protectedPurchase, true, 'vitrine anuncia compra protegida');
+      assert.strictEqual(r.data.store.pixConfigured, true);
+      ok('opt-in da compra protegida exige Pix de repasse e mostra comissão');
+
+      const compradorProt = client(pixBase);
+      r = await compradorProt(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: protectedProduct.id, name: 'Comprador Protegido',
+        email: `comprador-prot-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.paymentMode, 'protected');
+      assert.strictEqual(r.data.order.protected.status, 'awaiting_platform_confirmation');
+      assert.strictEqual(r.data.order.pixKey, 'chave-pix-ficticia@teste.com',
+        'Pix do pedido protegido vai para a plataforma, não para a loja');
+      assert.strictEqual(r.data.order.deliveredCode, null, 'código não sai antes da confirmação');
+      const protOrderId = r.data.order.id;
+      const protToken = r.data.accessToken;
+      r = await elisa(`/api/orders/${protOrderId}/confirm`, post({}));
+      assert.strictEqual(r.status, 409, 'vendedor não confirma pedido protegido');
+      r = await elisa('/api/orders');
+      const protListed = r.data.orders.find((o) => o.id === protOrderId);
+      assert.strictEqual(protListed.platform_fee_cents, 1000, 'comissão de 10% sobre R$ 100');
+      assert.strictEqual(protListed.seller_net_cents, 9000, 'líquido do vendedor');
+      r = await elisa('/api/wallet');
+      assert.strictEqual(r.data.wallet.protected.awaitingNetCents, 9000);
+      assert.strictEqual(r.data.wallet.protected.awaitingCount, 1);
+      r = await carla('/api/orders');
+      assert.ok(!r.data.orders.some((o) => o.id === protOrderId),
+        'isolamento: outra loja não vê o pedido protegido');
+      r = await elisa('/api/admin/protected-orders');
+      assert.strictEqual(r.status, 403, 'não-admin não vê filas da protegida');
+      r = await elisa(`/api/admin/protected-orders/${protOrderId}/confirm-payment`, post({}));
+      assert.strictEqual(r.status, 403, 'não-admin não confirma pagamento protegido');
+      r = await admin('/api/admin/protected-orders');
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data).slice(0, 200));
+      assert.ok(r.data.queues.awaitingConfirmation.some((o) => o.id === protOrderId));
+      assert.ok(r.data.totals.heldGrossCents >= 10000);
+      ok('pedido protegido paga à plataforma, comissão calculada e 403 para não-admin');
+
+      r = await admin(`/api/admin/protected-orders/${protOrderId}/confirm-payment`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.protectedStatus, 'delivered_awaiting_confirmation');
+      assert.ok(r.data.order.releaseAt, 'release_at de 48h registrado');
+      r = await compradorProt(`/api/public/orders/${protToken}`);
+      assert.strictEqual(r.data.order.deliveredCode, 'PROT-1', 'código entregue após confirmação da plataforma');
+      assert.strictEqual(r.data.order.protected.canConfirm, true);
+      r = await admin(`/api/admin/protected-orders/${protOrderId}/confirm-payment`, post({}));
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.duplicate, true, 'confirmar duas vezes não entrega outro código');
+      r = await compradorProt('/api/public/orders/token-errado-123/confirm-receipt', post({}));
+      assert.strictEqual(r.status, 404, 'comprador só age no próprio pedido (token)');
+      r = await compradorProt(`/api/public/orders/${protToken}/confirm-receipt`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.protected.status, 'release_ready');
+      r = await compradorProt(`/api/public/orders/${protToken}/confirm-receipt`, post({}));
+      assert.strictEqual(r.data.duplicate, true, 'confirmar recebimento duas vezes é idempotente');
+      r = await elisa('/api/wallet');
+      assert.strictEqual(r.data.wallet.protected.releaseReadyNetCents, 9000);
+      r = await admin(`/api/admin/protected-orders/${protOrderId}/mark-payout`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.protectedStatus, 'paid_out');
+      r = await admin(`/api/admin/protected-orders/${protOrderId}/mark-payout`, post({}));
+      assert.strictEqual(r.data.duplicate, true, 'marcar repasse duas vezes não duplica');
+      r = await elisa('/api/wallet');
+      assert.strictEqual(r.data.wallet.protected.paidOutNetCents, 9000);
+      assert.strictEqual(r.data.wallet.protected.feesPaidCents, 1000, 'comissão paga registrada');
+      r = await elisa('/api/sales');
+      const protSale = r.data.sales.find((sale) => sale.id === protOrderId);
+      assert.strictEqual(protSale.sellerNetCents, 9000);
+      assert.strictEqual(protSale.feeCents, 1000);
+      ok('ciclo protegido completo: confirma, entrega, comprador libera e repasse marca');
+
+      // Disputa congela e admin reembolsa.
+      r = await compradorProt(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: protectedProduct.id, name: 'Comprador Disputa',
+        email: `comprador-disputa-${run}@teste.com` }));
+      const disputeOrderId = r.data.order.id;
+      const disputeToken = r.data.accessToken;
+      r = await compradorProt(`/api/public/orders/${disputeToken}/dispute`,
+        post({ reason: 'cedo demais para disputar' }));
+      assert.strictEqual(r.status, 409, 'disputa antes da entrega é recusada');
+      r = await admin(`/api/admin/protected-orders/${disputeOrderId}/confirm-payment`, post({}));
+      assert.strictEqual(r.status, 200);
+      r = await compradorProt(`/api/public/orders/${disputeToken}/dispute`, post({
+        reason: 'O código veio inválido e não funcionou.',
+        refundPixKey: `reembolso-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.protected.status, 'disputed');
+      r = await admin(`/api/admin/protected-orders/${disputeOrderId}/mark-payout`, post({}));
+      assert.strictEqual(r.status, 409, 'disputa congela o repasse');
+      r = await admin('/api/admin/protected-orders');
+      const disputeQueued = r.data.queues.disputes.find((o) => o.id === disputeOrderId);
+      assert.ok(disputeQueued && disputeQueued.disputeReason.includes('inválido'));
+      assert.strictEqual(disputeQueued.disputeRefundPixKey, `reembolso-${run}@teste.com`);
+      r = await admin(`/api/admin/protected-orders/${disputeOrderId}/resolve-dispute`,
+        post({ decision: 'refund' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.protectedStatus, 'refunded');
+      r = await admin(`/api/admin/protected-orders/${disputeOrderId}/resolve-dispute`,
+        post({ decision: 'refund' }));
+      assert.strictEqual(r.data.duplicate, true, 'decidir disputa duas vezes não duplica');
+      r = await compradorProt(`/api/public/orders/${disputeToken}`);
+      assert.strictEqual(r.data.order.status, 'refunded');
+      assert.strictEqual(r.data.order.deliveredCode, null, 'reembolsado não expõe código');
+      ok('disputa congela repasse e admin reembolsa com registro');
+
+      // Liberação automática por tempo (48h) na leitura.
+      r = await compradorProt(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: protectedProduct.id, name: 'Comprador Paciente',
+        email: `comprador-paciente-${run}@teste.com` }));
+      const autoOrderId = r.data.order.id;
+      const autoToken = r.data.accessToken;
+      r = await admin(`/api/admin/protected-orders/${autoOrderId}/confirm-payment`, post({}));
+      assert.strictEqual(r.status, 200);
+      await setProtectedReleaseAt(autoOrderId, new Date(Date.now() - 60000).toISOString());
+      r = await compradorProt(`/api/public/orders/${autoToken}`);
+      assert.strictEqual(r.data.order.protected.status, 'release_ready',
+        'passou das 48h sem disputa: libera sozinho na leitura');
+      r = await compradorProt(`/api/public/orders/${autoToken}/dispute`,
+        post({ reason: 'tarde demais para disputar agora' }));
+      assert.strictEqual(r.status, 409, 'disputa após liberação é recusada');
+      r = await admin(`/api/admin/protected-orders/${autoOrderId}/mark-payout`, post({}));
+      assert.strictEqual(r.status, 200);
+      ok('liberação automática após 48h sem disputa');
+
+      // Desligar volta ao fluxo direto, sem quebrar nada.
+      r = await elisa('/api/store/settings', { method: 'PATCH',
+        body: JSON.stringify({ protectedEnabled: false }) });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.store.protectedEnabled, false);
+      r = await compradorProt(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: protectedProduct.id, name: 'Comprador Direto',
+        email: `comprador-direto-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.paymentMode, 'direct');
+      assert.strictEqual(r.data.order.pixKey, ELISA, 'direto volta a pagar para a loja');
+      r = await elisa(`/api/orders/${r.data.order.id}/cancel`, post({}));
+      assert.strictEqual(r.status, 200, 'fluxo direto continua igual');
+      const storeJsProt = fs.readFileSync(path.join(__dirname, '..', 'public', 'store.js'), 'utf8');
+      const orderJsProt = fs.readFileSync(path.join(__dirname, '..', 'public', 'order.js'), 'utf8');
+      const appJsProt = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      assert.ok(storeJsProt.includes("'protected_order_created'"), 'evento protected_order_created');
+      assert.ok(orderJsProt.includes("'dispute_opened'"), 'evento dispute_opened');
+      assert.ok(appJsProt.includes('ph-no-capture'), 'Pix de repasse mascarado no admin');
+      ok('desligar o opt-in volta ao Pix direto e eventos sem PII estão no front');
 
 
     } finally {

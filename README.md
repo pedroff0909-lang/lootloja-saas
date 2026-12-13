@@ -201,11 +201,13 @@ Planos ficam acessíveis pelo Início e por Conta → Perfil.
   navegador, mesmas validações de imagem do produto, ou URL), descrição
   pública, link público (copiar/WhatsApp) e código da loja. Nome, logo,
   descrição e selo aparecem no topo da loja pública.
-- **Conta → Pix da loja**: chave Pix que recebe as vendas (como antes).
+- **Conta → Pix da loja**: chave Pix das vendas comuns + opt-in da compra
+  protegida com chave Pix de repasse (ver seção própria).
 - **Carteira**: total vendido, hoje (dia em America/Sao_Paulo), 7 e 30
   dias, pedidos pendentes e ticket médio — **só pedidos entregues contam**
-  como venda. É só resumo: o dinheiro cai direto no Pix do vendedor, o
-  LootLoja não segura saldo. Abaixo, **Minhas vendas** lista as concluídas.
+  como venda. Venda comum cai direto no Pix do vendedor; na compra
+  protegida, a carteira mostra retido/liberado/repassado/comissões (ver
+  seção própria). Abaixo, **Minhas vendas** lista as concluídas.
 - **Conta → Verificação**: o vendedor solicita o selo ✓ (sem coletar
   documento); o admin aprova/recusa em **Admin → Verificações**, com
   registro em `store_verifications` (RLS) + auditoria. Loja verificada
@@ -283,6 +285,93 @@ ir substituindo pelos fornecedores que ele mesmo testar.
   migração idempotente SQLite + Postgres e RLS. Mensagens com máscara
   `ph-mask` no PostHog, token de chat removido dos eventos e
   `chat_started` sem conteúdo nem PII.
+
+## Compra protegida (escrow manual — piloto)
+
+Para o vendedor não "passar a perna" no comprador: loja que ativa a
+**compra protegida** (opt-in em **Conta → Pix da loja**, com chave Pix de
+repasse cadastrada) vende com o valor **retido pela plataforma**. Loja sem
+opt-in continua exatamente como antes: Pix direto ao vendedor, sem comissão.
+
+**Comissão:** `PLATFORM_FEE_PERCENT` (padrão **10%**, aceita decimal com
+ponto ou vírgula, teto de segurança 50%). É mostrada ao vendedor antes de
+ativar (com exemplo em R$) e no resumo de cada venda. O comprador paga o
+preço do produto; a comissão sai do repasse: venda de R$ 100,00 → vendedor
+recebe R$ 90,00, plataforma retém R$ 10,00. Percentual, comissão e líquido
+são calculados **no servidor** e congelados no pedido na criação.
+
+**Fluxo e estados** (`orders.payment_mode='protected'` +
+`protected_status`, separados do fluxo direto):
+
+1. `awaiting_platform_confirmation` — comprador paga Pix para a conta da
+   **plataforma** (reusa `PIX_KEY`/`PIX_RECEIVER_NAME`/`PIX_RECEIVER_CITY`,
+   as mesmas do Pix manual de assinatura). Código **não** é entregue ainda
+   e o vendedor não consegue confirmar/cancelar esse pedido.
+2. Admin confere valor/txid no banco e confirma em
+   **Admin → Repasses / Protegida** → código sai do estoque em transação e
+   aparece para o comprador (`delivered_awaiting_confirmation`), com
+   `release_at` = entrega + **48h**.
+3. Comprador toca em **"Recebi e funcionou"** na página do pedido →
+   `release_ready` na hora. Sem confirmação e sem disputa, a liberação é
+   **automática após 48h** (verificação preguiçosa nas leituras: página do
+   pedido, pedidos/carteira do vendedor e fila do admin — sem cron).
+4. **Disputa** (`disputed`): comprador abre com motivo (e chave Pix de
+   reembolso opcional) antes da liberação; o repasse **congela**. Admin
+   decide **liberar repasse** (`release_ready`) ou **reembolsar**
+   (`refunded`). O chat da loja continua disponível para conversar.
+5. `release_ready` entra na **fila de repasse** com o líquido e a chave Pix
+   de repasse da loja (snapshot do pedido) para copiar. Admin faz o Pix
+   manualmente e marca **repasse feito** (`paid_out`, com data/valor no
+   registro). Prazo prometido na tela: **repasse em até 2 dias úteis após
+   a liberação**. Antes da confirmação, admin também pode recusar/cancelar
+   (`canceled`) ou reembolsar (ex.: estoque zerado depois do pagamento).
+
+**Telas:** vitrine mostra o selo 🛡️ e avisa que o pagamento vai para o
+LootLoja retido; página do pedido mostra estado, prazo de liberação,
+botões de confirmar/disputar; **Carteira** do vendedor mostra a receber
+(retido), liberado para repasse, já repassado e comissões pagas;
+**Pedidos/Minhas vendas** mostram líquido e comissão por venda. Admin vê
+totais (retido, a repassar, comissões retidas/a reter, disputas) e as
+filas de confirmação, disputas, repasses, aguardando comprador e
+concluídos recentes.
+
+**Segurança:** só `ADMIN_EMAILS` confirma pagamento, marca repasse/reembolso
+e decide disputa (403 testado); comprador só age no próprio pedido pelo
+token; código só entrega após confirmação da plataforma; confirmar,
+repassar, reembolsar e decidir são **idempotentes** (repetir não entrega
+outro código nem duplica valor); toda transição vai para o `audit_log`.
+Colunas novas em `stores`/`orders` (tabelas já com RLS no Postgres),
+migrações idempotentes SQLite + Postgres, máscaras PostHog nas chaves Pix
+e eventos sem PII (`protected_order_created`, `dispute_opened`).
+
+**Piloto manual — o que o Pedro faz:**
+
+1. Manter `PIX_KEY`/`PIX_RECEIVER_*` (conta da plataforma) e
+   `ADMIN_EMAILS` configurados na Vercel; opcionalmente ajustar
+   `PLATFORM_FEE_PERCENT` (sem ela, 10%).
+2. Começar **pequeno**: 1–3 lojas de confiança, valores baixos, e conferir
+   cada Pix no app do banco (valor + txid) antes de confirmar.
+3. Todo dia olhar **Admin → Repasses / Protegida**: confirmar pagamentos,
+   decidir disputas e fazer os repasses liberados em até 2 dias úteis,
+   marcando cada um como feito só depois do Pix sair.
+4. Não misturar o dinheiro retido com o seu: o que está na fila é dos
+   vendedores/compradores até liberar. Guardar comprovantes dos repasses
+   e reembolsos.
+5. Avisar as lojas do piloto que é manual: confirmação e repasse dependem
+   da conferência humana, não são instantâneos.
+
+**Preparação para Asaas split (quando a conta sair):** o desenho já mapeia
+1:1 — a cobrança do comprador vira uma cobrança Asaas com **split** para a
+subconta/carteira do vendedor (líquido) e para a plataforma (comissão),
+com a liberação do split segurada até a confirmação do comprador/48h
+(escrow do Asaas) em vez do Pix manual + marcação no painel. Os estados
+`awaiting_platform_confirmation → delivered_awaiting_confirmation →
+release_ready/disputed → paid_out/refunded` continuam os mesmos; mudam só
+quem move o dinheiro (webhook do Asaas confirma o pagamento no lugar do
+clique do admin, e o repasse/reembolso vira chamada de API registrada nos
+mesmos campos `payout_at`/`refunded_at`). Nada disso está ligado agora:
+sem conta Asaas aprovada e teste em sandbox, o piloto é 100% manual.
+
 
 ## Monitoramento com PostHog (analytics, erros e sessão)
 

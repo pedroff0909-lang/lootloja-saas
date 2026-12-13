@@ -76,6 +76,10 @@ const SQLITE_SCHEMA = `
     description TEXT NOT NULL DEFAULT '',
     verification_status TEXT NOT NULL DEFAULT 'none'
       CHECK (verification_status IN ('none','pending','verified','rejected')),
+    protected_enabled INTEGER NOT NULL DEFAULT 0,
+    payout_pix_key TEXT,
+    payout_pix_receiver_name TEXT,
+    payout_pix_receiver_city TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS memberships (
@@ -171,9 +175,37 @@ const SQLITE_SCHEMA = `
     delivered_at TEXT,
     canceled_at TEXT,
     updated_at TEXT,
+    payment_mode TEXT NOT NULL DEFAULT 'direct'
+      CHECK (payment_mode IN ('direct','protected')),
+    protected_status TEXT
+      CHECK (protected_status IS NULL OR protected_status IN
+        ('awaiting_platform_confirmation','delivered_awaiting_confirmation',
+         'disputed','release_ready','paid_out','refunded','canceled')),
+    platform_fee_percent REAL,
+    platform_fee_cents INTEGER,
+    seller_net_cents INTEGER,
+    payout_pix_key TEXT,
+    payout_pix_receiver_name TEXT,
+    payout_pix_receiver_city TEXT,
+    platform_confirmed_at TEXT,
+    platform_confirmed_by TEXT,
+    buyer_confirmed_at TEXT,
+    release_at TEXT,
+    released_at TEXT,
+    payout_at TEXT,
+    payout_by TEXT,
+    refunded_at TEXT,
+    refunded_by TEXT,
+    dispute_reason TEXT,
+    dispute_refund_pix_key TEXT,
+    dispute_opened_at TEXT,
+    dispute_decided_at TEXT,
+    dispute_decided_by TEXT,
+    dispute_decision TEXT CHECK (dispute_decision IS NULL OR dispute_decision IN ('refund','release')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);
+  CREATE INDEX IF NOT EXISTS idx_orders_protected ON orders(payment_mode, protected_status, release_at);
   CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -344,6 +376,11 @@ function createSqliteDb(dbPath = DB_PATH) {
   addColumn('stores', 'description', "description TEXT NOT NULL DEFAULT ''");
   addColumn('stores', 'verification_status',
     "verification_status TEXT NOT NULL DEFAULT 'none'");
+  // Compra protegida (escrow manual): opt-in da loja + Pix de repasse.
+  addColumn('stores', 'protected_enabled', 'protected_enabled INTEGER NOT NULL DEFAULT 0');
+  addColumn('stores', 'payout_pix_key', 'payout_pix_key TEXT');
+  addColumn('stores', 'payout_pix_receiver_name', 'payout_pix_receiver_name TEXT');
+  addColumn('stores', 'payout_pix_receiver_city', 'payout_pix_receiver_city TEXT');
   addColumn('products', 'featured', 'featured INTEGER NOT NULL DEFAULT 0');
   addColumn('products', 'promo_price_cents', 'promo_price_cents INTEGER');
   addColumn('products', 'promo_ends_at', 'promo_ends_at TEXT');
@@ -356,11 +393,37 @@ function createSqliteDb(dbPath = DB_PATH) {
   addColumn('orders', 'delivered_at', 'delivered_at TEXT');
   addColumn('orders', 'canceled_at', 'canceled_at TEXT');
   addColumn('orders', 'updated_at', 'updated_at TEXT');
+  // Compra protegida: estados/valores separados do fluxo direto. Colunas em
+  // orders (tabela já protegida por RLS no Postgres) + auditoria em audit_log.
+  addColumn('orders', 'payment_mode', "payment_mode TEXT NOT NULL DEFAULT 'direct'");
+  addColumn('orders', 'protected_status', 'protected_status TEXT');
+  addColumn('orders', 'platform_fee_percent', 'platform_fee_percent REAL');
+  addColumn('orders', 'platform_fee_cents', 'platform_fee_cents INTEGER');
+  addColumn('orders', 'seller_net_cents', 'seller_net_cents INTEGER');
+  addColumn('orders', 'payout_pix_key', 'payout_pix_key TEXT');
+  addColumn('orders', 'payout_pix_receiver_name', 'payout_pix_receiver_name TEXT');
+  addColumn('orders', 'payout_pix_receiver_city', 'payout_pix_receiver_city TEXT');
+  addColumn('orders', 'platform_confirmed_at', 'platform_confirmed_at TEXT');
+  addColumn('orders', 'platform_confirmed_by', 'platform_confirmed_by TEXT');
+  addColumn('orders', 'buyer_confirmed_at', 'buyer_confirmed_at TEXT');
+  addColumn('orders', 'release_at', 'release_at TEXT');
+  addColumn('orders', 'released_at', 'released_at TEXT');
+  addColumn('orders', 'payout_at', 'payout_at TEXT');
+  addColumn('orders', 'payout_by', 'payout_by TEXT');
+  addColumn('orders', 'refunded_at', 'refunded_at TEXT');
+  addColumn('orders', 'refunded_by', 'refunded_by TEXT');
+  addColumn('orders', 'dispute_reason', 'dispute_reason TEXT');
+  addColumn('orders', 'dispute_refund_pix_key', 'dispute_refund_pix_key TEXT');
+  addColumn('orders', 'dispute_opened_at', 'dispute_opened_at TEXT');
+  addColumn('orders', 'dispute_decided_at', 'dispute_decided_at TEXT');
+  addColumn('orders', 'dispute_decided_by', 'dispute_decided_by TEXT');
+  addColumn('orders', 'dispute_decision', 'dispute_decision TEXT');
   raw.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token
     ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid
     ON orders(txid) WHERE txid IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);`);
+    CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);
+    CREATE INDEX IF NOT EXISTS idx_orders_protected ON orders(payment_mode, protected_status, release_at);`);
   const seed = raw.prepare(
     'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES (?,?,?,?,?) ON CONFLICT(code) DO NOTHING');
   for (const plan of PLANS) seed.run(...plan);
@@ -415,6 +478,10 @@ const PG_SCHEMA = `
     description text NOT NULL DEFAULT '',
     verification_status text NOT NULL DEFAULT 'none'
       CHECK (verification_status IN ('none','pending','verified','rejected')),
+    protected_enabled boolean NOT NULL DEFAULT false,
+    payout_pix_key text,
+    payout_pix_receiver_name text,
+    payout_pix_receiver_city text,
     created_at timestamptz NOT NULL DEFAULT now()
   );
   -- Migração idempotente: Pix da loja pública do vendedor.
@@ -426,6 +493,11 @@ const PG_SCHEMA = `
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS verification_status text NOT NULL DEFAULT 'none';
+  -- Compra protegida (escrow manual): opt-in + Pix de repasse do vendedor.
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS protected_enabled boolean NOT NULL DEFAULT false;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_key text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_receiver_name text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS payout_pix_receiver_city text;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -530,6 +602,33 @@ const PG_SCHEMA = `
     delivered_at timestamptz,
     canceled_at timestamptz,
     updated_at timestamptz,
+    payment_mode text NOT NULL DEFAULT 'direct'
+      CHECK (payment_mode IN ('direct','protected')),
+    protected_status text
+      CHECK (protected_status IS NULL OR protected_status IN
+        ('awaiting_platform_confirmation','delivered_awaiting_confirmation',
+         'disputed','release_ready','paid_out','refunded','canceled')),
+    platform_fee_percent double precision,
+    platform_fee_cents integer,
+    seller_net_cents integer,
+    payout_pix_key text,
+    payout_pix_receiver_name text,
+    payout_pix_receiver_city text,
+    platform_confirmed_at timestamptz,
+    platform_confirmed_by text,
+    buyer_confirmed_at timestamptz,
+    release_at timestamptz,
+    released_at timestamptz,
+    payout_at timestamptz,
+    payout_by text,
+    refunded_at timestamptz,
+    refunded_by text,
+    dispute_reason text,
+    dispute_refund_pix_key text,
+    dispute_opened_at timestamptz,
+    dispute_decided_at timestamptz,
+    dispute_decided_by text,
+    dispute_decision text CHECK (dispute_decision IS NULL OR dispute_decision IN ('refund','release')),
     created_at timestamptz NOT NULL DEFAULT now()
   );
   -- Migração idempotente: compra pública (token do comprador + Pix do vendedor).
@@ -541,6 +640,31 @@ const PG_SCHEMA = `
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS canceled_at timestamptz;
   ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+  -- Compra protegida: colunas em orders/stores, tabelas já com RLS (PG_RLS).
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_mode text NOT NULL DEFAULT 'direct';
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS protected_status text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_fee_percent double precision;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_fee_cents integer;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS seller_net_cents integer;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_key text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_receiver_name text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_pix_receiver_city text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_confirmed_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS platform_confirmed_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_confirmed_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS release_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS released_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS payout_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_reason text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_refund_pix_key text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_opened_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decided_at timestamptz;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decided_by text;
+  ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispute_decision text;
+  CREATE INDEX IF NOT EXISTS idx_orders_protected ON orders(payment_mode, protected_status, release_at);
   CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_access_token ON orders(access_token_hash) WHERE access_token_hash IS NOT NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_txid ON orders(txid) WHERE txid IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_orders_store_status ON orders(store_id, status, id);

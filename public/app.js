@@ -56,7 +56,7 @@ function showSection(name) {
   if (name === 'suppliers') loadSuppliers();
   if (name === 'wallet') loadWallet();
   if (name === 'settings') { loadSettings(); loadVerification(); loadSupport(); }
-  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); loadAdminVerifications(); loadAdminChatReports(); }
+  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); loadAdminVerifications(); loadAdminChatReports(); loadAdminProtected(); }
 }
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
@@ -404,6 +404,8 @@ function showAdminTab(name) {
   if (name === 'stores') loadAdminStores();
   if (name === 'approvals') loadAdminRequests();
   if (name === 'verifications') loadAdminVerifications();
+  if (name === 'reports') loadAdminChatReports();
+  if (name === 'protected') loadAdminProtected();
 }
 $$('[data-admin-tab]').forEach((tab) =>
   tab.addEventListener('click', () => showAdminTab(tab.dataset.adminTab)));
@@ -566,6 +568,15 @@ async function loadSettings() {
     form.elements.pixKey.value = d.store.pixKey || '';
     form.elements.pixReceiverName.value = d.store.pixReceiverName || '';
     form.elements.pixReceiverCity.value = d.store.pixReceiverCity || '';
+    form.elements.protectedEnabled.checked = Boolean(d.store.protectedEnabled);
+    form.elements.payoutPixKey.value = d.store.payoutPixKey || '';
+    form.elements.payoutPixReceiverName.value = d.store.payoutPixReceiverName || '';
+    form.elements.payoutPixReceiverCity.value = d.store.payoutPixReceiverCity || '';
+    $('#protectedFeeHint').textContent =
+      `Comissão da plataforma: ${d.store.platformFeePercent}% sobre cada venda protegida, descontada do repasse. Exemplo: venda de R$ 100,00 → você recebe ${brl(Math.round(10000 * (100 - d.store.platformFeePercent) / 100))}. O comprador paga o preço do produto.`;
+    $('#protectedPlatformHint').textContent = d.store.platformPixConfigured
+      ? '✅ Pix da plataforma configurado: ao ativar, as vendas protegidas já podem abrir.'
+      : '⚠️ O Pix da plataforma ainda não foi configurado pelo dono do LootLoja: você pode salvar o opt-in, mas a venda protegida só abre depois disso.';
     renderStoreCode(d.store.code);
     renderProfile(d.store);
     renderStoreLink();
@@ -574,7 +585,9 @@ async function loadSettings() {
 $('#settingsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
-    const d = await api('/api/store/settings', { method: 'PATCH', body: JSON.stringify(formData(e.target)) });
+    const payload = formData(e.target);
+    payload.protectedEnabled = e.target.elements.protectedEnabled.checked;
+    const d = await api('/api/store/settings', { method: 'PATCH', body: JSON.stringify(payload) });
     storeSettings = d.store;
     renderStoreCode(d.store.code);
     renderStoreLink();
@@ -587,6 +600,15 @@ const orderStatusLabel = {
   pending: '⏳ Aguardando confirmação do Pix', paid: '💚 Pago',
   delivered: '✅ Entregue', canceled: '❌ Cancelado', refunded: '↩️ Reembolsado',
 };
+const protectedStatusLabel = {
+  awaiting_platform_confirmation: '🛡️ Protegido · aguardando confirmação da plataforma',
+  delivered_awaiting_confirmation: '🛡️ Protegido · entregue, valor retido aguardando comprador',
+  disputed: '🛡️ Protegido · em disputa, repasse congelado',
+  release_ready: '🛡️ Protegido · liberado para repasse',
+  paid_out: '🛡️ Protegido · repassado para você',
+  refunded: '🛡️ Protegido · reembolsado ao comprador',
+  canceled: '🛡️ Protegido · cancelado pela plataforma',
+};
 async function loadOrders() {
   const el = $('#ordersList');
   try {
@@ -594,12 +616,15 @@ async function loadOrders() {
     el.innerHTML = orders.length ? orders.map((o) => `
       <article class="request-card order-card">
         <strong>${escapeHtml(o.product_name)} — ${brl(o.total_cents)}</strong>
-        <span>${escapeHtml(orderStatusLabel[o.status] || o.status)}</span>
+        <span>${escapeHtml(o.payment_mode === 'protected'
+          ? (protectedStatusLabel[o.protected_status] || o.protected_status_label || '🛡️ Compra protegida')
+          : (orderStatusLabel[o.status] || o.status))}</span>
+        ${o.payment_mode === 'protected' ? `<span>Você recebe ${brl(o.seller_net_cents)} · comissão ${brl(o.platform_fee_cents)} (${escapeHtml(o.platform_fee_percent)}%)${o.release_at && o.protected_status === 'delivered_awaiting_confirmation' ? ` · libera até ${escapeHtml(fmtDateTime(o.release_at))} sem disputa` : ''}${o.payout_at ? ` · repassado em ${escapeHtml(fmtDateTime(o.payout_at))}` : ''}</span>` : ''}
         <span class="ph-mask">Comprador: ${escapeHtml(o.customer_name || '—')}${o.customer_email ? ` (${escapeHtml(o.customer_email)})` : ''}${o.customer_whatsapp ? ` · WhatsApp ${escapeHtml(o.customer_whatsapp)}` : ''}</span>
         <small class="ph-mask">Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.created_at).toLocaleString('pt-BR'))}</small>
         ${o.status === 'delivered' && o.delivered_code
           ? `<small class="ph-no-capture">Código entregue: <code>${escapeHtml(o.delivered_code)}</code></small>` : ''}
-        ${o.status === 'pending' || o.status === 'paid' ? `
+        ${o.payment_mode !== 'protected' && (o.status === 'pending' || o.status === 'paid') ? `
         <div class="row">
           <button type="button" class="btn-primary" data-order-confirm="${escapeHtml(o.id)}">Confirmar pagamento e entregar</button>
           <button type="button" class="btn-ghost danger" data-order-cancel="${escapeHtml(o.id)}">Cancelar pedido</button>
@@ -772,12 +797,29 @@ async function loadWallet() {
     $('#walletPendingNote').textContent = wallet.pendingCount
       ? `Pedidos aguardando confirmação (${brl(wallet.pendingCents)})`
       : 'Pedidos aguardando confirmação';
+    const prot = wallet.protected || {};
+    $('#walletProtectedAwaiting').textContent = brl(prot.awaitingNetCents);
+    $('#walletProtectedAwaitingNote').textContent =
+      `A receber líquido (retido aguardando) · ${prot.awaitingCount || 0} pedido(s)${prot.disputedCount ? ` · ${prot.disputedCount} em disputa` : ''}`;
+    $('#walletProtectedReady').textContent = brl(prot.releaseReadyNetCents);
+    $('#walletProtectedReadyNote').textContent =
+      `Liberado para repasse · ${prot.releaseReadyCount || 0} pedido(s)`;
+    $('#walletProtectedPaid').textContent = brl(prot.paidOutNetCents);
+    $('#walletProtectedPaidNote').textContent =
+      `Já repassado para você · ${prot.paidOutCount || 0} pedido(s)`;
+    $('#walletProtectedFees').textContent = brl(prot.feesPaidCents);
+    $('#walletProtectedNote').textContent = prot.enabled
+      ? `Compra protegida ativa · comissão de ${prot.feePercent}% só nas vendas protegidas. Repasse em até 2 dias úteis após a liberação.`
+      : `Compra protegida desligada · comissão de ${prot.feePercent ?? 10}% se você ativar em Conta → Pix da loja.`;
     $('#walletTicket').textContent = brl(wallet.averageTicketCents);
     $('#walletTicketNote').textContent = `Ticket médio · ${wallet.salesCount} venda(s) concluída(s)`;
     $('#salesList').innerHTML = sales.length ? sales.map((sale) => `
       <article class="request-card">
         <strong>${escapeHtml(sale.productName)} — ${brl(sale.totalCents)}</strong>
         <span class="ph-mask">Comprador: ${escapeHtml(sale.customerName || '—')}${sale.customerEmail ? ` (${escapeHtml(sale.customerEmail)})` : ''}</span>
+        ${sale.paymentMode === 'protected'
+          ? `<span>🛡️ ${escapeHtml(sale.protectedStatusLabel || 'Compra protegida')} · você recebe ${brl(sale.sellerNetCents)} · comissão ${brl(sale.feeCents)} (${escapeHtml(sale.feePercent)}%)</span>`
+          : ''}
         <small>${escapeHtml(fmtDateTime(sale.soldAt))} · ✅ Entregue</small>
       </article>`).join('')
       : `<div class="empty-state"><span class="empty-icon" aria-hidden="true">👛</span>
@@ -970,6 +1012,91 @@ async function loadSuppliers() {
 }
 
 /* ----- Admin: denúncias de chat ----- */
+
+/* ----- Admin: compra protegida / repasses ----- */
+function protectedAdminCard(o, actionsHtml) {
+  return `
+    <article class="request-card">
+      <strong>${escapeHtml(o.storeName)} · ${escapeHtml(o.productName)} — ${brl(o.totalCents)}</strong>
+      <span>${escapeHtml(o.protectedStatusLabel || o.protectedStatus)}</span>
+      <span>Vendedor recebe <strong>${brl(o.sellerNetCents)}</strong> · comissão ${brl(o.feeCents)} (${escapeHtml(o.feePercent)}%)</span>
+      <span class="ph-mask">Comprador: ${escapeHtml(o.buyerName || '—')}${o.buyerEmail ? ` (${escapeHtml(o.buyerEmail)})` : ''}${o.buyerWhatsapp ? ` · WhatsApp ${escapeHtml(o.buyerWhatsapp)}` : ''}</span>
+      <small class="ph-mask">Pedido nº ${escapeHtml(o.id)} · loja ${escapeHtml(o.storeCode || '—')} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(fmtDateTime(o.createdAt))}${o.releaseAt ? ` · libera até ${escapeHtml(fmtDateTime(o.releaseAt))}` : ''}</small>
+      ${o.payoutPixKey ? `<small class="ph-no-capture">Pix de repasse: <code>${escapeHtml(o.payoutPixKey)}</code> · ${escapeHtml(o.payoutPixReceiverName || '')} · ${escapeHtml(o.payoutPixReceiverCity || '')}
+        <button type="button" class="link-btn" data-copy-text="${escapeHtml(o.payoutPixKey)}">Copiar chave</button></small>` : ''}
+      ${o.disputeReason ? `<p class="ph-mask"><strong>Motivo da disputa:</strong> ${escapeHtml(o.disputeReason)}</p>` : ''}
+      ${o.disputeRefundPixKey ? `<small class="ph-no-capture">Pix de reembolso do comprador: <code>${escapeHtml(o.disputeRefundPixKey)}</code>
+        <button type="button" class="link-btn" data-copy-text="${escapeHtml(o.disputeRefundPixKey)}">Copiar chave</button></small>` : ''}
+      ${actionsHtml || ''}
+    </article>`;
+}
+async function loadAdminProtected() {
+  const el = $('#adminProtected');
+  const summaryEl = $('#adminProtectedSummary');
+  if (!el) return;
+  try {
+    const d = await api('/api/admin/protected-orders');
+    const t = d.totals || {};
+    summaryEl.innerHTML = [
+      ['🔒', brl(t.heldGrossCents), `retido (${t.heldCount || 0} pedido(s))`],
+      ['🔓', brl(t.toPayoutNetCents), `a repassar (${t.toPayoutCount || 0})`],
+      ['🧾', brl(t.feesCollectedCents), 'comissões já retidas'],
+      ['🚩', t.disputedCount || 0, 'disputas abertas'],
+    ].map(([icon, value, label]) => `
+      <article class="stat-card"><p><strong>${escapeHtml(value)}</strong>${icon} ${escapeHtml(label)}</p></article>`).join('');
+    const q = d.queues || {};
+    const section = (title, list, actions) => `
+      <h3 class="subsection-title">${escapeHtml(title)} (${list.length})</h3>
+      ${list.length ? list.map((o) => protectedAdminCard(o, actions(o))).join('')
+        : '<p class="section-sub">Nada nesta fila. 🎉</p>'}`;
+    el.innerHTML =
+      section('⏳ Aguardando confirmação do Pix na plataforma', q.awaitingConfirmation || [], (o) => `
+        <div class="row">
+          <button type="button" class="btn-primary" data-protected-action="confirm-payment" data-id="${escapeHtml(o.id)}">Confirmar Pix e entregar código</button>
+          <button type="button" class="btn-ghost danger" data-protected-action="reject-payment" data-id="${escapeHtml(o.id)}">Recusar / cancelar</button>
+          <button type="button" class="btn-ghost danger" data-protected-action="refund" data-id="${escapeHtml(o.id)}">Reembolsar comprador</button>
+        </div>`)
+      + section('🚩 Disputas abertas (repasse congelado)', q.disputes || [], (o) => `
+        <div class="row">
+          <button type="button" class="btn-primary" data-protected-action="resolve-release" data-id="${escapeHtml(o.id)}">Decidir: liberar repasse</button>
+          <button type="button" class="btn-ghost danger" data-protected-action="resolve-refund" data-id="${escapeHtml(o.id)}">Decidir: reembolsar comprador</button>
+        </div>`)
+      + section('🔓 Liberados para repasse', q.releaseReady || [], (o) => `
+        <div class="row">
+          <button type="button" class="btn-primary" data-protected-action="mark-payout" data-id="${escapeHtml(o.id)}">Já repassei ${brl(o.sellerNetCents)} — marcar feito</button>
+        </div>`)
+      + section('🔒 Entregues aguardando comprador (48h)', q.awaitingBuyer || [], () => '')
+      + section('✅ Concluídos recentes', q.recentCompleted || [], () => '');
+    el.querySelectorAll('[data-copy-text]').forEach((btn) => btn.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(btn.dataset.copyText); msg('Chave Pix copiada! 📋'); }
+      catch { msg('Não consegui copiar. Selecione a chave e copie manualmente.', 'error'); }
+    }));
+    el.querySelectorAll('[data-protected-action]').forEach((btn) => btn.addEventListener('click', async () => {
+      const action = btn.dataset.protectedAction;
+      const confirms = {
+        'confirm-payment': 'O Pix já caiu na conta da plataforma? Ao confirmar, o código é entregue e o valor fica retido.',
+        'reject-payment': 'Cancelar este pedido protegido? Nenhum código será entregue.',
+        refund: 'Marcar reembolso ao comprador? Faça o Pix de volta antes ou logo depois de marcar.',
+        'resolve-release': 'Decidir a disputa a favor da loja e liberar o repasse?',
+        'resolve-refund': 'Decidir a disputa a favor do comprador e marcar reembolso? Faça o Pix de volta.',
+        'mark-payout': 'Você já fez o Pix de repasse para a chave da loja? Marcar como feito não move dinheiro sozinho.',
+      };
+      if (!confirm(confirms[action] || 'Confirmar ação?')) return;
+      const endpoint = action.startsWith('resolve-') ? 'resolve-dispute' : action;
+      const body = action === 'resolve-release' ? { decision: 'release' }
+        : action === 'resolve-refund' ? { decision: 'refund' } : {};
+      try {
+        const result = await api(`/api/admin/protected-orders/${btn.dataset.id}/${endpoint}`,
+          { method: 'POST', body: JSON.stringify(body) });
+        msg(result.message); loadAdminProtected(); refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+  } catch (err) {
+    summaryEl.innerHTML = '';
+    el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`;
+  }
+}
+
 async function loadAdminChatReports() {
   const el = $('#adminChatReports');
   if (!el) return;
