@@ -1,0 +1,155 @@
+'use strict';
+// Teste de ponta a ponta local: sobe o servidor numa porta temporária com banco descartável
+// e exercita cadastro, login, isolamento A/B, limite do Grátis, checkout mock,
+// webhook (2x, idempotente), recuperação de senha, /health, backup e restauração.
+const assert = require('node:assert');
+const { spawn, execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lootloja-test-'));
+const dbPath = path.join(tmp, 'test.db');
+const port = 3400 + Math.floor(Math.random() * 500);
+const base = `http://127.0.0.1:${port}`;
+let passed = 0;
+function ok(name) { passed++; console.log(`  ✓ ${name}`); }
+
+function client() {
+  let cookie = '';
+  return async (pathname, options = {}) => {
+    const res = await fetch(base + pathname, {
+      ...options,
+      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}), ...(options.headers || {}) },
+    });
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) cookie = setCookie.split(';')[0];
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, data };
+  };
+}
+const post = (body) => ({ method: 'POST', body: JSON.stringify(body) });
+
+async function main() {
+  const server = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
+    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  server.stdout.on('data', (d) => { serverLog += d; });
+  server.stderr.on('data', (d) => { serverLog += d; });
+  try {
+    for (let i = 0; i < 50; i++) {
+      try { const r = await fetch(`${base}/health`); if (r.ok) break; } catch { /* subindo */ }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.strictEqual(health.ok, true); assert.strictEqual(health.paymentMode, 'mock');
+    ok('/health OK em modo mock (sem cobrança real)');
+
+    const a = client(); const b = client();
+    let r = await a('/api/auth/register', post({ name: 'Ana', storeName: 'Loja da Ana', email: 'ana@teste.com', password: 'senha12345' }));
+    assert.strictEqual(r.status, 201, JSON.stringify(r.data)); ok('cadastro A cria conta + loja + plano Grátis');
+    r = await b('/api/auth/register', post({ name: 'Beto', storeName: 'Loja do Beto', email: 'beto@teste.com', password: 'senha12345' }));
+    assert.strictEqual(r.status, 201); ok('cadastro B cria conta + loja');
+
+    r = await a('/api/products', post({ name: 'Conta King Legacy', priceCents: 4990 }));
+    assert.strictEqual(r.status, 201);
+    const productA = r.data.product.id;
+    r = await a(`/api/products/${productA}/codes`, post({ codes: ['CODIGO-SECRETO-1'] }));
+    assert.strictEqual(r.data.added, 1); ok('A cadastra produto e código de estoque');
+
+    r = await b(`/api/products/${productA}`);
+    assert.strictEqual(r.status, 404, 'B não pode ver produto de A');
+    r = await b('/api/products');
+    assert.strictEqual(r.data.products.length, 0);
+    r = await b('/api/orders', post({ productId: productA }));
+    assert.strictEqual(r.status, 404);
+    ok('ISOLAMENTO: usuário B não acessa produto/pedido da loja A');
+
+    for (let i = 2; i <= 5; i++) {
+      r = await a('/api/products', post({ name: `Produto ${i}`, priceCents: 1000 }));
+      assert.strictEqual(r.status, 201);
+    }
+    r = await a('/api/products', post({ name: 'Produto 6', priceCents: 1000 }));
+    assert.strictEqual(r.status, 403); assert.match(r.data.error, /Limite do plano/);
+    ok('limite do plano Grátis barra o 6º produto');
+
+    r = await a('/api/orders', post({ productId: productA, customerName: 'Cliente', customerEmail: 'cliente@teste.com' }));
+    assert.strictEqual(r.status, 201); assert.strictEqual(r.data.order.delivered_code, 'CODIGO-SECRETO-1');
+    ok('pedido entrega código do estoque automaticamente');
+
+    r = await a('/api/subscription/checkout', post({ plan: 'pro' }));
+    assert.strictEqual(r.status, 201); assert.strictEqual(r.data.mode, 'mock');
+    const providerPaymentId = r.data.payment.providerPaymentId;
+    ok('checkout mock cria cobrança pendente sem cobrar de verdade');
+
+    const webhook = { id: 'evt_teste_1', event: 'PAYMENT_CONFIRMED', payment: { id: providerPaymentId, value: 29.90 } };
+    let w = await fetch(`${base}/webhooks/asaas`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'asaas-access-token': 'token-de-teste' }, body: JSON.stringify(webhook) });
+    assert.strictEqual(w.status, 200); assert.strictEqual((await w.json()).duplicate, false);
+    r = await a('/api/me');
+    assert.strictEqual(r.data.subscription.plan, 'pro'); assert.strictEqual(r.data.subscription.status, 'active');
+    ok('webhook de pagamento confirmado libera o plano Pro');
+
+    w = await fetch(`${base}/webhooks/asaas`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'asaas-access-token': 'token-de-teste' }, body: JSON.stringify(webhook) });
+    assert.strictEqual((await w.json()).duplicate, true);
+    r = await a('/api/subscription');
+    assert.strictEqual(r.data.payments.filter((p) => p.status === 'confirmed').length, 1);
+    ok('webhook repetido é idempotente (não libera/registra duas vezes)');
+
+    w = await fetch(`${base}/webhooks/asaas`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'asaas-access-token': 'errado' }, body: JSON.stringify(webhook) });
+    assert.strictEqual(w.status, 401); ok('webhook com token errado é recusado');
+
+    r = await a('/api/products', post({ name: 'Produto 6', priceCents: 1000 }));
+    assert.strictEqual(r.status, 201); ok('após upgrade Pro, limite maior libera novo produto');
+
+    const anon = client();
+    r = await anon('/api/auth/login', post({ email: 'ana@teste.com', password: 'errada123' }));
+    assert.strictEqual(r.status, 401);
+    r = await anon('/api/auth/login', post({ email: 'ana@teste.com', password: 'senha12345' }));
+    assert.strictEqual(r.status, 200); ok('login recusa senha errada e aceita a certa');
+
+    r = await anon('/api/auth/forgot-password', post({ email: 'ana@teste.com' }));
+    assert.strictEqual(r.status, 200);
+    r = await a('/api/dev/outbox');
+    const resetEmail = r.data.emails.find((e) => e.template === 'password_reset');
+    assert.ok(resetEmail, 'e-mail de recuperação na outbox');
+    const token = resetEmail.body.match(/reset=([A-Za-z0-9_-]+)/)[1];
+    r = await anon('/api/auth/reset-password', post({ token, password: 'novaSenha123' }));
+    assert.strictEqual(r.status, 200);
+    r = await anon('/api/auth/login', post({ email: 'ana@teste.com', password: 'novaSenha123' }));
+    assert.strictEqual(r.status, 200);
+    // Sessões antigas foram invalidadas na troca de senha; reloga para conferir a outbox.
+    await a('/api/auth/login', post({ email: 'ana@teste.com', password: 'novaSenha123' }));
+    const templates = new Set((await a('/api/dev/outbox')).data.emails.map((e) => e.template));
+    for (const t of ['welcome', 'charge_created', 'payment_confirmed', 'password_reset']) {
+      assert.ok(templates.has(t), `template ${t} na outbox`);
+    }
+    ok('recuperação de senha gera e-mail na outbox e troca a senha');
+
+    // Backup -> restauração em cópia -> conferir dados
+    const backupPath = path.join(tmp, 'backup.db');
+    const restoredPath = path.join(tmp, 'restaurado.db');
+    const env = { ...process.env, DB_PATH: dbPath };
+    const backupOut = JSON.parse(execFileSync(process.execPath,
+      [path.join(__dirname, '..', 'scripts', 'backup.js'), backupPath], { env, encoding: 'utf8' }));
+    assert.strictEqual(backupOut.ok, true); assert.ok(backupOut.users >= 2);
+    const restoreOut = JSON.parse(execFileSync(process.execPath,
+      [path.join(__dirname, '..', 'scripts', 'restore.js'), backupPath, restoredPath], { env, encoding: 'utf8' }));
+    assert.strictEqual(restoreOut.ok, true);
+    assert.strictEqual(restoreOut.counts.users, 2);
+    assert.strictEqual(restoreOut.counts.stores, 2);
+    assert.ok(restoreOut.counts.products >= 6);
+    ok('backup gerado e restaurado em cópia com dados conferidos');
+
+    console.log(`\nTODOS OS TESTES PASSARAM (${passed} verificações)`);
+  } catch (err) {
+    console.error('\nFALHOU:', err.message);
+    console.error('--- log do servidor ---\n', serverLog.slice(-2000));
+    process.exitCode = 1;
+  } finally {
+    server.kill('SIGTERM');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+main();

@@ -1,0 +1,7 @@
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
+main{max-width:720px;margin:auto;padding:24px}h1{margin-bottom:4px}
+section{background:#1e293b;border-radius:16px;padding:20px;margin:16px 0}
+form{display:grid;gap:10px;margin:14px 0}input{padding:12px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#fff}
+button{padding:12px;border:0;border-radius:10px;background:#22c55e;color:#052e16;font-weight:700;cursor:pointer}
+button.ghost{background:transparent;color:#e2e8f0;border:1px solid #475569}
+.row{display:flex;flex-wrap:wrap;gap:10px}.badge{color:#facc15;font-weight:600}li{margin:8px 0}

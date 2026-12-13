@@ -1,0 +1,48 @@
+# LootLoja no Render — caminho de hospedagem que combina com o código atual.
+# O app é um servidor Node contínuo (src/server.js) com banco SQLite em arquivo
+# (data/lootloja.db). Por isso ele precisa de disco persistente montado em
+# /app/data. Na Vercel (serverless, filesystem temporário) esse banco seria
+# apagado — lá só faria sentido depois de migrar para Postgres/Supabase.
+#
+# Como usar: subir este projeto para o GitHub, criar conta no Render,
+# "New > Blueprint", escolher o repositório e confirmar. O Render lê este
+# arquivo, constrói o Dockerfile e pede os segredos marcados com sync: false
+# (nenhum segredo real fica neste arquivo).
+services:
+  - type: web
+    name: lootloja
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Starter = sempre ligado. O plano free dorme após 15 min e NÃO aceita
+    # disco persistente, então não serve para o banco SQLite.
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: lootloja-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /app/data/lootloja.db
+      # Preencher depois do primeiro deploy com a URL pública do serviço
+      # (ex.: https://lootloja.onrender.com) ou com o domínio próprio.
+      - key: APP_URL
+        sync: false
+      # Asaas: começar em sandbox; produção só com conta aprovada.
+      # Sem ASAAS_API_KEY o pagamento roda em mock (não cobra ninguém).
+      - key: ASAAS_ENV
+        value: sandbox
+      - key: ASAAS_API_KEY
+        sync: false
+      - key: ASAAS_WEBHOOK_TOKEN
+        sync: false
+      # E-mail transacional (opcional; sem isso fica na outbox local).
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: PAST_DUE_GRACE_DAYS
+        value: "5"

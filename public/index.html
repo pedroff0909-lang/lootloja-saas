@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LootLoja — sua loja de jogos</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+  <header><h1>🎮 LootLoja</h1><p>Sua loja profissional para vender jogos, códigos e itens digitais.</p>
+  <p id="mode" class="badge"></p></header>
+
+  <section id="auth">
+    <h2>Entrar ou criar conta</h2>
+    <form id="registerForm">
+      <input name="name" placeholder="Seu nome" required>
+      <input name="storeName" placeholder="Nome da sua loja" required>
+      <input name="email" type="email" placeholder="E-mail" required>
+      <input name="password" type="password" placeholder="Senha (mín. 8 caracteres)" required>
+      <button>Criar conta grátis</button>
+    </form>
+    <form id="loginForm">
+      <input name="email" type="email" placeholder="E-mail" required>
+      <input name="password" type="password" placeholder="Senha" required>
+      <button>Entrar</button>
+    </form>
+    <form id="forgotForm">
+      <input name="email" type="email" placeholder="E-mail para recuperar senha" required>
+      <button class="ghost">Recuperar senha</button>
+    </form>
+    <form id="resetForm" hidden>
+      <input name="password" type="password" placeholder="Nova senha (mín. 8)" required>
+      <button>Salvar nova senha</button>
+    </form>
+  </section>
+
+  <section id="panel" hidden>
+    <h2 id="hello"></h2>
+    <p id="planInfo"></p>
+    <div class="row">
+      <button data-plan="pro">Assinar Pro — R$ 29,90/mês</button>
+      <button data-plan="loja">Assinar Loja — R$ 59,90/mês</button>
+      <button id="cancelPlan" class="ghost">Cancelar assinatura</button>
+      <button id="logout" class="ghost">Sair</button>
+    </div>
+    <h3>Produtos</h3>
+    <form id="productForm">
+      <input name="name" placeholder="Nome do produto" required>
+      <input name="price" placeholder="Preço em reais (ex.: 19,90)" required>
+      <button>Cadastrar produto</button>
+    </form>
+    <ul id="products"></ul>
+  </section>
+  <p id="msg" role="status"></p>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+'use strict';
+// E-mail transacional: sempre grava na outbox primeiro.
+// Sem provedor configurado = mock local (fica na outbox, status queued).
+// Com RESEND_API_KEY + EMAIL_FROM, envia via Resend e marca sent/failed.
+const TEMPLATES = {
+  welcome: (d) => ({ subject: 'Bem-vindo ao LootLoja 🎮', body: `Olá, ${d.name}!\n\nSua loja "${d.storeName}" foi criada no plano Grátis.\nCadastre seus primeiros produtos e comece a vender.\n\nEquipe LootLoja` }),
+  password_reset: (d) => ({ subject: 'Recuperação de senha do LootLoja', body: `Olá, ${d.name}.\n\nUse o link abaixo em até 1 hora para criar uma nova senha:\n${d.resetUrl}\n\nSe não foi você, ignore este e-mail.` }),
+  charge_created: (d) => ({ subject: `Cobrança do plano ${d.planName} criada`, body: `Olá!\n\nCriamos a cobrança de ${d.amount} do plano ${d.planName}.\nPague aqui: ${d.invoiceUrl || '(link no painel)'}\n\nAssim que o pagamento confirmar, o plano libera sozinho.` }),
+  payment_confirmed: (d) => ({ subject: `Pagamento confirmado — plano ${d.planName} ativo ✅`, body: `Olá!\n\nRecebemos ${d.amount} e o plano ${d.planName} da sua loja já está ativo.\nObrigado por assinar o LootLoja!` }),
+  payment_overdue: (d) => ({ subject: 'Pagamento atrasado do LootLoja', body: `Olá!\n\nA cobrança do plano ${d.planName} venceu. Você tem alguns dias de tolerância para pagar sem perder os recursos.\nRegularize aqui: ${d.invoiceUrl || '(link no painel)'}` }),
+};
+
+async function queueEmail(db, { storeId = null, to, template, data = {} }) {
+  const make = TEMPLATES[template];
+  if (!make) throw new Error(`template desconhecido: ${template}`);
+  const { subject, body } = make(data);
+  const info = db.prepare(
+    'INSERT INTO email_outbox(store_id,to_email,template,subject,body,provider) VALUES (?,?,?,?,?,?)'
+  ).run(storeId, to, template, subject, body, process.env.RESEND_API_KEY ? 'resend' : 'mock');
+  const id = Number(info.lastInsertRowid);
+  if (process.env.RESEND_API_KEY && process.env.EMAIL_FROM) {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [to], subject, text: body }),
+      });
+      if (!res.ok) throw new Error(`Resend HTTP ${res.status}`);
+      db.prepare("UPDATE email_outbox SET status='sent', sent_at=datetime('now') WHERE id=?").run(id);
+    } catch (err) {
+      db.prepare("UPDATE email_outbox SET status='failed', error=? WHERE id=?").run(String(err.message || err), id);
+    }
+  }
+  return id;
+}
+module.exports = { queueEmail, TEMPLATES };
