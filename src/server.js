@@ -16,6 +16,7 @@ const { hashPassword, verifyPassword, randomToken, tokenHash, slugify } = requir
 const { queueEmail } = require('./email');
 const asaas = require('./asaas');
 const pix = require('./pix');
+const { posthogConfig } = require('./analytics');
 const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -269,6 +270,12 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/plans' && method === 'GET') {
     return sendJson(res, 200, { ok: true, plans: await db.all('SELECT * FROM plans ORDER BY price_cents') });
+  }
+  if (p === '/api/public-config' && method === 'GET') {
+    // Só configuração pública do navegador (chave pública do PostHog).
+    // Sem POSTHOG_KEY, analytics é null e nenhum script externo é injetado.
+    return sendJson(res, 200, { ok: true, analytics: posthogConfig() },
+      { 'Cache-Control': 'no-store' });
   }
 
   // ---------- Auth ----------
@@ -953,7 +960,7 @@ async function handler(req, res) {
     // Estáticos: na Vercel quem serve é a CDN (public/); este caminho é o
     // do servidor local/Render.
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!['index.html', 'styles.css', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404); return res.end('Não encontrado'); }
+    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404); return res.end('Não encontrado'); }
     const full = path.join(__dirname, '..', 'public', file);
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] });
     return res.end(fs.readFileSync(full));

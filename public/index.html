@@ -98,11 +98,11 @@
 
     <div class="panel-body">
       <div class="panel-section" data-panel="overview">
-        <h2 id="hello"></h2>
+        <h2 id="hello" class="ph-mask"></h2>
         <div class="stat-grid">
           <article class="stat-card plan-card">
             <span class="stat-icon" aria-hidden="true">👑</span>
-            <p id="planInfo"></p>
+            <p id="planInfo" class="ph-mask"></p>
             <button type="button" class="link-btn" data-goto="plans">Ver planos →</button>
           </article>
           <article class="stat-card">
@@ -173,11 +173,11 @@
           <div class="image-field">
             <span class="field-label">Foto do produto</span>
             <div id="imagePreview" class="image-preview" hidden>
-              <img id="imagePreviewImg" alt="Prévia da foto do produto">
+              <img id="imagePreviewImg" class="ph-no-capture" alt="Prévia da foto do produto">
               <button type="button" class="btn-ghost danger" id="removeImage">Remover foto</button>
             </div>
             <label class="upload-btn" for="imageInput">📷 Escolher foto da galeria</label>
-            <input type="file" id="imageInput" accept="image/jpeg,image/png,image/webp" hidden>
+            <input type="file" id="imageInput" class="ph-no-capture" accept="image/jpeg,image/png,image/webp" hidden>
             <p class="form-hint">A foto é comprimida no seu celular antes de enviar (máx. 800px).</p>
             <label>…ou cole a URL de uma imagem
               <input name="imageUrl" type="url" inputmode="url" placeholder="https://exemplo.com/foto.jpg" maxlength="500">
@@ -236,7 +236,7 @@
             <p class="current-tag" hidden>Seu plano atual</p>
           </article>
         </div>
-        <div id="pixBox" class="pix-box" hidden></div>
+        <div id="pixBox" class="pix-box ph-no-capture" hidden></div>
         <div id="myRequests" class="my-requests"></div>
         <div class="account-area">
           <h3>Sua conta</h3>
@@ -295,6 +295,7 @@
 
   <p id="msg" class="toast" role="status" aria-live="polite"></p>
 </main>
+<script src="/analytics.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

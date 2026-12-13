@@ -39,7 +39,7 @@ npm start       # http://localhost:3000 (SQLite local)
 
 ```bash
 npm run check   # sintaxe de todos os arquivos JS
-npm test        # suíte completa contra SQLite descartável (41 verificações)
+npm test        # suíte completa contra SQLite descartável (43 verificações)
 ```
 
 A mesma suíte roda contra um Postgres real descartável:
@@ -149,6 +149,50 @@ O código de estoque só é consumido na confirmação, nunca na criação do
 pedido. Na Vercel, os rewrites `/loja/*` e `/pedido/*` caem na função
 (`vercel.json`); slug/token inexistente responde 404 amigável.
 
+## Monitoramento com PostHog (analytics, erros e sessão)
+
+O PostHog já está instalado no código, **desligado até ter chave**. Sem
+`POSTHOG_KEY`, nenhum script externo é carregado e o app funciona
+exatamente como antes.
+
+Para ligar (uma vez, ~5 min):
+
+1. Criar conta/projeto grátis em https://posthog.com, escolhendo a região
+   **US** ou **EU** (não dá para trocar depois sem criar outro projeto).
+2. Nas configurações do projeto, copiar a **Project API Key** (começa com
+   `phc_`). Ela é pública por design — vai para o navegador e não dá
+   acesso de leitura. **Nunca** usar uma Personal API Key (`phx_...`) aqui.
+3. Na Vercel, em **Project Settings > Environment Variables**, cadastrar
+   `POSTHOG_KEY` = a chave `phc_...` e `POSTHOG_HOST` =
+   `https://us.i.posthog.com` (ou `https://eu.i.posthog.com` se o projeto
+   for EU). Depois fazer **redeploy** para as variáveis valerem.
+4. Abrir o app, navegar um pouco e conferir os eventos chegando no
+   PostHog (Activity/Events). No painel do PostHog, vale ativar
+   **Session Replay** e **Error Tracking** nas configurações do projeto e
+   colocar um **limite de cobrança** (billing limit) para nunca passar do
+   plano grátis sem querer.
+
+O que é medido (funil, sem dado pessoal): `landing_viewed`,
+`signup_started`, `signup_completed`, `login_completed`,
+`product_created`, `store_link_copied`, `store_viewed`,
+`checkout_started`, `order_created`, `plan_checkout_started` e
+`payment_request_created` — só com IDs internos, slug público da loja,
+plano e valores. Usuário logado é identificado só como `user_<id>` +
+`store_id` (sem e-mail/nome) e o `reset` acontece no logout. Erros do
+navegador são capturados automaticamente (`capture_exceptions`).
+
+Privacidade (LGPD): autocapture e pageview automáticos ficam
+**desligados** (só eventos manuais); na gravação de sessão, **todos os
+inputs são mascarados** (`maskAllInputs`), textos sensíveis usam
+`.ph-mask`/`data-ph-mask` e áreas com chave Pix, QR Code e código
+entregue usam `.ph-no-capture` (fora da gravação). A rede da gravação não
+captura URL/headers/corpo, **Do Not Track é respeitado** e um
+`before_send` remove token de pedido (`/pedido/<token>`), token de reset,
+query/hash e e-mails de qualquer evento antes do envio. Senha, chave Pix
+e código de estoque nunca são enviados em evento nenhum. Ainda assim,
+como há gravação de sessão, o certo é avisar os usuários nos Termos/
+Política de Privacidade quando o PostHog for ligado de verdade.
+
 ## Ligar o dinheiro de verdade (depois)
 
 1. **Conta no Asaas aprovada**, em nome de recebedor elegível (maior de
@@ -160,7 +204,8 @@ pedido. Na Vercel, os rewrites `/loja/*` e `/pedido/*` caem na função
 3. **E-mail transacional** (ex.: Resend): `RESEND_API_KEY` + `EMAIL_FROM`
    com domínio verificado. Sem isso, e-mails ficam na outbox do banco.
 4. **Domínio próprio** (opcional no começo) apontando para a Vercel.
-5. **Monitoramento:** monitor gratuito (ex.: UptimeRobot) em `/health`.
+5. **Monitoramento:** PostHog (ver seção própria acima) para funil/erros/
+   sessão e um monitor gratuito (ex.: UptimeRobot) em `/health` para uptime.
    Também ajuda a manter o Supabase acordado, mas não substitui uso real.
 
 Isso não exige abrir CNPJ/empresa agora; formalização é uma decisão
@@ -178,7 +223,9 @@ src/auth.js      senha (scrypt), tokens, slug
 src/asaas.js     cliente Asaas (mock sem chave; sandbox/produção por env)
 src/pix.js       Pix manual: BR Code copia-e-cola, QR SVG, admins
 src/email.js     templates + outbox (+ envio via Resend se configurado)
+src/analytics.js configuração pública do PostHog (POSTHOG_KEY/HOST)
 public/          telas (painel, loja pública /loja, pedido /pedido) — CDN na Vercel
+public/analytics.js  carrega o PostHog (só com chave) com máscaras de privacidade
 schema.sql       schema Postgres idempotente p/ colar no SQL Editor
 scripts/         backup/restauração do SQLite local (plano B/dev)
 tests/test.js    suíte de ponta a ponta (SQLite ou TEST_DATABASE_URL)

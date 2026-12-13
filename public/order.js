@@ -49,16 +49,16 @@ function renderOrder(o) {
     <article class="request-card">
       <strong>${escapeHtml(o.product.name)} — ${brl(o.totalCents)}</strong>
       <span>Loja: ${escapeHtml(o.store.name)}</span>
-      <small>Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.createdAt).toLocaleString('pt-BR'))}</small>
+      <small class="ph-mask">Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.createdAt).toLocaleString('pt-BR'))}</small>
     </article>
     ${o.status === 'delivered' && o.deliveredCode ? `
-      <div class="delivered-code">
+      <div class="delivered-code ph-no-capture">
         <span>Seu código</span>
         <code>${escapeHtml(o.deliveredCode)}</code>
         <button type="button" class="btn-primary" id="copyCode">Copiar código</button>
       </div>` : ''}
     ${o.status === 'pending' && o.brCode ? `
-      <div class="pix-box">
+      <div class="pix-box ph-no-capture">
         <h3>Pague via Pix — ${brl(o.totalCents)}</h3>
         <p class="section-sub">Ainda não pagou? Escaneie o QR Code ou copie o código abaixo.</p>
         <div class="pix-qr">${o.qrSvg || ''}</div>
@@ -69,7 +69,7 @@ function renderOrder(o) {
           <textarea readonly rows="3">${escapeHtml(o.brCode)}</textarea>
         </label>
         <button type="button" class="btn-primary" id="copyOrderPix">Copiar código Pix</button>
-        <p class="form-hint">Recebedor: ${escapeHtml(o.receiverName || '')} · Identificação (txid): ${escapeHtml(o.txid || '')}</p>
+        <p class="form-hint ph-mask">Recebedor: ${escapeHtml(o.receiverName || '')} · Identificação (txid): ${escapeHtml(o.txid || '')}</p>
       </div>` : ''}`;
   const copyCode = $('#copyCode');
   if (copyCode) copyCode.addEventListener('click', async () => {

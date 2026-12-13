@@ -13,6 +13,8 @@ const escapeHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 const brl = (cents) => 'R$ ' + (Number(cents || 0) / 100).toFixed(2).replace('.', ',');
+// Analytics (PostHog): sem chave, no-op. Sem nome/e-mail/WhatsApp/chave Pix.
+const analytics = window.LootLojaAnalytics || { capture() {}, identify() {}, reset() {} };
 
 async function api(path, options = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -46,7 +48,7 @@ function renderProducts() {
     return `
     <li class="product-card store-card">
       ${src
-        ? `<img class="product-photo" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
+        ? `<img class="product-photo ph-no-capture" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
         : '<span class="product-photo placeholder" aria-hidden="true">🎁</span>'}
       <div class="product-info">
         <div class="product-head">
@@ -82,6 +84,10 @@ function startCheckout(productId) {
   $('#checkoutForm').hidden = false;
   $('#checkoutBox').hidden = false;
   $('#checkoutBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  analytics.capture('checkout_started', {
+    store_slug: slug, product_id: selectedProduct.id,
+    price_cents: selectedProduct.priceCents,
+  });
   $('#checkoutForm').elements.name.focus();
 }
 $('#checkoutCancel').addEventListener('click', () => {
@@ -105,6 +111,10 @@ $('#checkoutForm').addEventListener('submit', async (e) => {
     });
     form.hidden = true;
     const o = d.order;
+    analytics.capture('order_created', {
+      store_slug: slug, product_id: selectedProduct.id, order_id: o.id,
+      total_cents: o.totalCents, status: o.status,
+    });
     // qrSvg é gerado pelo servidor a partir do BR Code; o restante é escapado.
     $('#orderPixBox').innerHTML = `
       <div class="pix-box">
@@ -120,7 +130,7 @@ $('#checkoutForm').addEventListener('submit', async (e) => {
           <textarea readonly rows="3">${escapeHtml(o.brCode || '')}</textarea>
         </label>
         <button type="button" class="btn-primary" id="copyOrderPix">Copiar código Pix</button>
-        <p class="form-hint">Recebedor: ${escapeHtml(o.receiverName || '')} · Identificação (txid): ${escapeHtml(o.txid || '')}</p>
+        <p class="form-hint ph-mask">Recebedor: ${escapeHtml(o.receiverName || '')} · Identificação (txid): ${escapeHtml(o.txid || '')}</p>
         <a class="btn-ghost btn-link" href="/pedido/${encodeURIComponent(d.accessToken)}">Acompanhar meu pedido →</a>
         <p class="form-hint">⚠️ Guarde o link do pedido: é lá que você recebe o código. Não feche esta página sem salvar.</p>
       </div>`;
@@ -145,6 +155,10 @@ async function loadStore() {
     document.title = `${storeInfo.name} — LootLoja`;
     $('#storeName').textContent = storeInfo.name;
     $('#pixWarning').hidden = storeInfo.pixConfigured;
+    analytics.capture('store_viewed', {
+      store_slug: storeInfo.slug, product_count: productsCache.length,
+      pix_configured: storeInfo.pixConfigured,
+    });
     const categories = [...new Set(productsCache.map((p) => p.category).filter(Boolean))].sort();
     $('#categoryFilter').innerHTML = '<option value="">Todas</option>'
       + categories.map((c) => `<option>${escapeHtml(c)}</option>`).join('');

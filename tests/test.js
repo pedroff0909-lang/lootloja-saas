@@ -16,6 +16,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lootloja-test-'));
 const dbPath = path.join(tmp, 'test.db');
@@ -78,13 +79,51 @@ async function resetExpiresAt(token) {
 }
 // Sufixo único por execução: permite rodar a suíte de novo no mesmo Postgres
 // de teste sem colidir com os usuários da execução anterior.
+// Roda public/analytics.js num "navegador" falso para provar o comportamento
+// sem chave (nenhum script externo), com chave fictícia (snippet oficial
+// assíncrono + máscaras) e com Do Not Track (nem busca a config).
+async function runAnalytics({ config = null, dnt = false } = {}) {
+  const createdScripts = [];
+  const insertedScripts = [];
+  let fetchCalls = 0;
+  const sandbox = {
+    console,
+    URL,
+    navigator: { doNotTrack: dnt ? '1' : '0' },
+    fetch: async () => {
+      fetchCalls++;
+      return { ok: true, json: async () => ({ ok: true, analytics: config }) };
+    },
+    document: {
+      createElement: (tag) => {
+        const el = { tagName: tag.toUpperCase() };
+        if (tag === 'script') createdScripts.push(el);
+        return el;
+      },
+      getElementsByTagName: () => [{
+        parentNode: { insertBefore: (el) => insertedScripts.push(el) },
+      }],
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.location = { origin: 'https://lootloja-teste.example.com' };
+  vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(__dirname, '..', 'public', 'analytics.js'), 'utf8');
+  vm.runInContext(code, sandbox);
+  // Eventos antes da config resolver ficam na fila local.
+  sandbox.window.LootLojaAnalytics.capture('landing_viewed', { page: 'landing', email: 'nao@vaza.com' });
+  sandbox.window.LootLojaAnalytics.identify(42, 7);
+  await new Promise((r) => setTimeout(r, 20));
+  return { sandbox, createdScripts, insertedScripts, fetchCalls: () => fetchCalls };
+}
+
 const run = Date.now().toString(36);
 const ANA = `ana-${run}@teste.com`; const BETO = `beto-${run}@teste.com`; const CLIENTE = `cliente-${run}@teste.com`;
 
 async function main() {
   const testDatabaseUrl = process.env.TEST_DATABASE_URL || '';
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste', APP_URL: `${APP_URL_TESTE}/` },
+    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste', APP_URL: `${APP_URL_TESTE}/`, POSTHOG_KEY: '', POSTHOG_HOST: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -99,6 +138,39 @@ async function main() {
     assert.strictEqual(health.ok, true); assert.strictEqual(health.paymentMode, 'mock');
     assert.strictEqual(health.database, testDatabaseUrl ? 'postgres' : 'sqlite');
     ok(`/health OK em modo mock (sem cobrança real), banco=${health.database}`);
+
+    // ---------- PostHog sem chave: nada externo, app igual ----------
+    const { posthogConfig } = require('../src/analytics');
+    assert.strictEqual(posthogConfig({}), null);
+    assert.strictEqual(posthogConfig({ POSTHOG_KEY: 'phx_chave_pessoal_nao_pode' }), null,
+      'Personal API Key (phx_) nunca é aceita como chave pública');
+    assert.strictEqual(posthogConfig({ POSTHOG_KEY: 'phc_teste' }).host, 'https://us.i.posthog.com');
+    assert.strictEqual(
+      posthogConfig({ POSTHOG_KEY: 'phc_teste', POSTHOG_HOST: 'https://eu.i.posthog.com/' }).uiHost,
+      'https://eu.posthog.com');
+    assert.strictEqual(
+      posthogConfig({ POSTHOG_KEY: 'phc_teste', POSTHOG_HOST: 'https://evil.example.com' }).host,
+      'https://us.i.posthog.com', 'host desconhecido cai para o oficial US');
+    let publicConfig = await (await fetch(`${base}/api/public-config`)).json();
+    assert.deepStrictEqual(publicConfig, { ok: true, analytics: null },
+      'sem POSTHOG_KEY, config pública não traz analytics');
+    for (const pagePath of ['/', '/loja/loja-que-nao-existe']) {
+      const html = await (await fetch(base + pagePath)).text();
+      assert.ok(html.includes('/analytics.js'), `${pagePath} carrega o analytics local`);
+      assert.ok(!/<script[^>]+src="https?:\/\/[^"]*posthog/i.test(html),
+        `${pagePath} não injeta script externo do PostHog sem chave`);
+      assert.ok(!html.includes('phc_'), `${pagePath} não traz chave embutida`);
+    }
+    const semChave = await runAnalytics({ config: null });
+    assert.strictEqual(semChave.createdScripts.length, 0, 'sem chave, nenhum script é criado');
+    assert.strictEqual(semChave.sandbox.window.posthog, undefined, 'sem chave, posthog nem existe');
+    const comDnt = await runAnalytics({
+      dnt: true,
+      config: { provider: 'posthog', key: 'phc_teste_ficticia', host: 'https://us.i.posthog.com', uiHost: 'https://us.posthog.com' },
+    });
+    assert.strictEqual(comDnt.fetchCalls(), 0, 'Do Not Track: nem busca a config');
+    assert.strictEqual(comDnt.createdScripts.length, 0, 'Do Not Track: nenhum script externo');
+    ok('PostHog sem chave/DNT: nenhum script externo e app funciona igual');
 
     const a = client(); const b = client();
     let r = await a('/api/auth/register', post({ name: 'Ana', storeName: 'Loja da Ana', email: ANA, password: 'senha12345' }));
@@ -493,7 +565,8 @@ async function main() {
     const pixServer = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
       env: { ...process.env, PORT: String(pixPort), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl,
         NODE_ENV: 'test', ASAAS_API_KEY: '', PIX_KEY: 'chave-pix-ficticia@teste.com',
-        PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN, APP_URL: APP_URL_TESTE },
+        PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN, APP_URL: APP_URL_TESTE,
+        POSTHOG_KEY: 'phc_chave_ficticia_de_teste', POSTHOG_HOST: 'https://eu.i.posthog.com/' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     try {
@@ -503,6 +576,83 @@ async function main() {
       }
       const pixHealth = await (await fetch(`${pixBase}/health`)).json();
       assert.strictEqual(pixHealth.paymentMode, 'pix-manual');
+
+      // ---------- PostHog com chave fictícia: config pública sem segredo ----------
+      const configRes = await fetch(`${pixBase}/api/public-config`);
+      const configText = await configRes.text();
+      publicConfig = JSON.parse(configText);
+      assert.deepStrictEqual(publicConfig.analytics, {
+        provider: 'posthog', key: 'phc_chave_ficticia_de_teste',
+        host: 'https://eu.i.posthog.com', uiHost: 'https://eu.posthog.com',
+      });
+      for (const segredo of ['chave-pix-ficticia@teste.com', 'token-de-teste', ADMIN]) {
+        assert.ok(!configText.includes(segredo), `config pública não vaza ${segredo}`);
+      }
+      const comChave = await runAnalytics({ config: publicConfig.analytics });
+      assert.strictEqual(comChave.insertedScripts.length, 1, 'snippet injeta um script');
+      assert.strictEqual(comChave.insertedScripts[0].src,
+        'https://eu-assets.i.posthog.com/static/array.js', 'SDK oficial assíncrono do CDN EU');
+      assert.strictEqual(comChave.insertedScripts[0].async, true, 'script não bloqueia a página');
+      const initArgs = comChave.sandbox.window.posthog._i[0];
+      assert.strictEqual(initArgs[0], 'phc_chave_ficticia_de_teste');
+      const phConfig = initArgs[1];
+      assert.strictEqual(phConfig.api_host, 'https://eu.i.posthog.com');
+      assert.strictEqual(phConfig.ui_host, 'https://eu.posthog.com');
+      assert.strictEqual(phConfig.autocapture, false, 'autocapture desligado');
+      assert.strictEqual(phConfig.capture_pageview, false, 'pageview automático desligado');
+      assert.strictEqual(phConfig.capture_exceptions, true, 'erros do navegador capturados');
+      assert.strictEqual(phConfig.respect_dnt, true, 'Do Not Track respeitado');
+      assert.strictEqual(phConfig.person_profiles, 'identified_only');
+      assert.strictEqual(phConfig.session_recording.maskAllInputs, true, 'todos os inputs mascarados');
+      assert.match(phConfig.session_recording.maskTextSelector, /ph-mask/);
+      assert.strictEqual(phConfig.session_recording.blockClass, 'ph-no-capture');
+      assert.strictEqual(phConfig.session_recording.recordBody, false);
+      assert.strictEqual(phConfig.session_recording.recordHeaders, false);
+      assert.strictEqual(phConfig.session_recording.maskCapturedNetworkRequestFn({}), null,
+        'rede da gravação é descartada');
+      // Fila pré-carregamento: evento sem e-mail e identify só com IDs.
+      const queued = [...comChave.sandbox.window.posthog];
+      const landing = queued.find((q) => q[0] === 'capture' && q[1] === 'landing_viewed');
+      assert.ok(landing && !JSON.stringify(landing).includes('nao@vaza.com'),
+        'propriedade sensível é removida do evento');
+      const identify = queued.find((q) => q[0] === 'identify');
+      assert.strictEqual(JSON.stringify(identify),
+        JSON.stringify(['identify', 'user_42', { store_id: 7 }]));
+      // before_send remove token de pedido/reset, e-mail e código entregue.
+      const cleaned = phConfig.before_send({
+        event: '$exception',
+        properties: {
+          $current_url: 'https://lootloja-teste.example.com/pedido/TOKEN-SECRETO?reset=ABC123',
+          $pathname: '/pedido/TOKEN-SECRETO',
+          $referrer: 'https://exemplo.com/?email=alguem@teste.com',
+          $exception_message: 'falhou para alguem@teste.com em /pedido/TOKEN-SECRETO',
+          delivered_code: 'CODIGO-SECRETO', pix_key: 'chave@teste.com',
+          $el_text: 'CODIGO-SECRETO', $input_value: 'senha123',
+          $exception_list: [{ stacktrace: { frames: [{ vars: { senha: 'senha123' } }] } }],
+        },
+        $set: { email: 'alguem@teste.com', store_id: 7 },
+      });
+      const cleanedText = JSON.stringify(cleaned);
+      for (const segredo of ['TOKEN-SECRETO', 'ABC123', 'alguem@teste.com', 'CODIGO-SECRETO', 'chave@teste.com', 'senha123']) {
+        assert.ok(!cleanedText.includes(segredo), `before_send remove ${segredo}`);
+      }
+      assert.ok(cleaned.properties.$current_url.endsWith('/pedido/[redacted]'));
+      assert.strictEqual(cleaned.$set.store_id, 7, '$set sanitizado mantém só o ID interno');
+      // Eventos do funil existem nas telas e máscaras estão nos pontos certos.
+      const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      const storeJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'store.js'), 'utf8');
+      const orderJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'order.js'), 'utf8');
+      for (const eventName of ['landing_viewed', 'signup_started', 'signup_completed',
+        'login_completed', 'product_created', 'store_link_copied',
+        'plan_checkout_started', 'payment_request_created']) {
+        assert.ok(appJs.includes(`'${eventName}'`), `evento ${eventName} no painel`);
+      }
+      for (const eventName of ['store_viewed', 'checkout_started', 'order_created']) {
+        assert.ok(storeJs.includes(`'${eventName}'`), `evento ${eventName} na loja pública`);
+      }
+      assert.ok(appJs.includes('ph-no-capture') && orderJs.includes('delivered-code ph-no-capture'),
+        'código entregue fora da gravação de sessão');
+      ok('PostHog com chave: snippet mascarado, funil e before_send sem segredos');
       const admin = client(pixBase); const carla = client(pixBase); const davi = client(pixBase);
       r = await admin('/api/auth/register', post({ name: 'Admin', storeName: 'Loja Admin', email: ADMIN, password: 'senha12345' }));
       assert.strictEqual(r.status, 201);

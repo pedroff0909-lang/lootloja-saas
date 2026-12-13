@@ -14,6 +14,9 @@ const escapeHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 const brl = (cents) => 'R$ ' + (Number(cents || 0) / 100).toFixed(2).replace('.', ',');
+// Analytics (PostHog): sem chave configurada, vira no-op. Só IDs internos e
+// números — nunca nome, e-mail, senha, chave Pix ou código de estoque.
+const analytics = window.LootLojaAnalytics || { capture() {}, identify() {}, reset() {} };
 
 async function api(path, options = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -77,7 +80,7 @@ function renderProducts(products) {
     return `
     <li class="product-card${isActive(p) ? '' : ' paused'}">
       ${src
-        ? `<img class="product-photo" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
+        ? `<img class="product-photo ph-no-capture" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
         : '<span class="product-photo placeholder" aria-hidden="true">🎁</span>'}
       <div class="product-info">
         <div class="product-head">
@@ -286,7 +289,7 @@ function showPixBox(d) {
       <textarea readonly rows="3">${escapeHtml(d.brCode)}</textarea>
     </label>
     <button type="button" class="btn-primary" id="copyPix">Copiar código Pix</button>
-    <p class="form-hint">Recebedor: ${escapeHtml(d.receiverName)} · Identificação (txid): ${escapeHtml(d.request.txid)} · Status: ${escapeHtml(statusLabel[d.request.status] || d.request.status)}</p>`;
+    <p class="form-hint ph-mask">Recebedor: ${escapeHtml(d.receiverName)} · Identificação (txid): ${escapeHtml(d.request.txid)} · Status: ${escapeHtml(statusLabel[d.request.status] || d.request.status)}</p>`;
   $('#copyPix').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(d.brCode); msg('Código Pix copiado! Cole no app do seu banco 📋'); }
     catch { msg('Não consegui copiar automaticamente. Selecione o código e copie manualmente.', 'error'); }
@@ -300,7 +303,7 @@ function renderMyRequests(requests) {
     <article class="request-card">
       <strong>Plano ${escapeHtml(r.plan)} — ${brl(r.amountCents)}</strong>
       <span>${escapeHtml(statusLabel[r.status] || r.status)}</span>
-      <small>txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
+      <small class="ph-mask">txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
       ${r.status === 'pending' && r.brCode ? `<button type="button" class="btn-ghost" data-show-pix="${escapeHtml(r.id)}">Ver QR Code / código Pix</button>` : ''}
     </article>`).join('');
   el.querySelectorAll('[data-show-pix]').forEach((btn) => btn.addEventListener('click', () => {
@@ -318,8 +321,8 @@ async function loadAdminRequests() {
     el.innerHTML = requests.length ? requests.map((r) => `
       <article class="request-card">
         <strong>${escapeHtml(r.storeName)} — Plano ${escapeHtml(r.planName)} · ${brl(r.amountCents)}</strong>
-        <span>${escapeHtml(r.ownerEmail)}</span>
-        <small>txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
+        <span class="ph-mask">${escapeHtml(r.ownerEmail)}</span>
+        <small class="ph-mask">txid ${escapeHtml(r.txid)} · ${escapeHtml(new Date(r.createdAt).toLocaleString('pt-BR'))}</small>
         <div class="row">
           <button type="button" class="btn-primary" data-decide="approve" data-id="${escapeHtml(r.id)}">Aprovar e liberar plano</button>
           <button type="button" class="btn-ghost danger" data-decide="reject" data-id="${escapeHtml(r.id)}">Recusar</button>
@@ -342,9 +345,9 @@ function renderStoreLink() {
   const url = storeSettings.publicUrl || (location.origin + storeSettings.publicPath);
   const whats = 'https://wa.me/?text=' + encodeURIComponent(
     `Confira minha loja de games! Produtos com entrega após confirmação do Pix: ${url}`);
-  for (const [input, copyBtn, whatsLink] of [
-    ['#storeLink', '#copyStoreLink', '#whatsStoreLink'],
-    ['#storeLinkSettings', '#copyStoreLinkSettings', '#whatsStoreLinkSettings'],
+  for (const [input, copyBtn, whatsLink, source] of [
+    ['#storeLink', '#copyStoreLink', '#whatsStoreLink', 'overview'],
+    ['#storeLinkSettings', '#copyStoreLinkSettings', '#whatsStoreLinkSettings', 'settings'],
   ]) {
     const el = $(input); if (el) el.value = url;
     const w = $(whatsLink); if (w) w.href = whats;
@@ -352,8 +355,16 @@ function renderStoreLink() {
     if (btn && !btn.dataset.bound) {
       btn.dataset.bound = '1';
       btn.addEventListener('click', async () => {
-        try { await navigator.clipboard.writeText(url); msg('Link da loja copiado! Compartilhe com seus clientes 🔗'); }
-        catch { msg('Não consegui copiar automaticamente. Selecione o link e copie manualmente.', 'error'); }
+        // Lê a URL atual do campo (a loja pode ter sido renomeada depois).
+        const currentUrl = ($(input) && $(input).value) || url;
+        try {
+          await navigator.clipboard.writeText(currentUrl);
+          analytics.capture('store_link_copied', {
+            source, store_id: storeSettings && storeSettings.id,
+            store_slug: storeSettings && storeSettings.slug,
+          });
+          msg('Link da loja copiado! Compartilhe com seus clientes 🔗');
+        } catch { msg('Não consegui copiar automaticamente. Selecione o link e copie manualmente.', 'error'); }
       });
     }
   }
@@ -398,10 +409,10 @@ async function loadOrders() {
       <article class="request-card order-card">
         <strong>${escapeHtml(o.product_name)} — ${brl(o.total_cents)}</strong>
         <span>${escapeHtml(orderStatusLabel[o.status] || o.status)}</span>
-        <span>Comprador: ${escapeHtml(o.customer_name || '—')}${o.customer_email ? ` (${escapeHtml(o.customer_email)})` : ''}${o.customer_whatsapp ? ` · WhatsApp ${escapeHtml(o.customer_whatsapp)}` : ''}</span>
-        <small>Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.created_at).toLocaleString('pt-BR'))}</small>
+        <span class="ph-mask">Comprador: ${escapeHtml(o.customer_name || '—')}${o.customer_email ? ` (${escapeHtml(o.customer_email)})` : ''}${o.customer_whatsapp ? ` · WhatsApp ${escapeHtml(o.customer_whatsapp)}` : ''}</span>
+        <small class="ph-mask">Pedido nº ${escapeHtml(o.id)} · txid ${escapeHtml(o.txid || '—')} · ${escapeHtml(new Date(o.created_at).toLocaleString('pt-BR'))}</small>
         ${o.status === 'delivered' && o.delivered_code
-          ? `<small>Código entregue: <code>${escapeHtml(o.delivered_code)}</code></small>` : ''}
+          ? `<small class="ph-no-capture">Código entregue: <code>${escapeHtml(o.delivered_code)}</code></small>` : ''}
         ${o.status === 'pending' || o.status === 'paid' ? `
         <div class="row">
           <button type="button" class="btn-primary" data-order-confirm="${escapeHtml(o.id)}">Confirmar pagamento e entregar</button>
@@ -429,9 +440,17 @@ async function loadOrders() {
 }
 
 
+let landingViewedSent = false;
+let signupStartedSent = false;
+let pendingLoginEvent = false;
 async function refresh() {
   try {
     const me = await api('/api/me');
+    analytics.identify(me.user.id, me.store.id);
+    if (pendingLoginEvent) {
+      pendingLoginEvent = false;
+      analytics.capture('login_completed', { store_id: me.store.id, plan: me.subscription.plan });
+    }
     $('#auth').hidden = true; $('#panel').hidden = false;
     $('#hello').textContent = `Olá, ${me.user.name} 👋`;
     $('#planInfo').textContent = `Plano ${me.subscription.planName} · ${me.subscription.status} — loja ${me.store.name}`;
@@ -447,17 +466,35 @@ async function refresh() {
     renderProducts(products);
   } catch {
     $('#auth').hidden = false; $('#panel').hidden = true;
+    if (!landingViewedSent) {
+      landingViewedSent = true;
+      analytics.capture('landing_viewed', { page: 'landing' });
+    }
     const health = await api('/health').catch(() => null);
     if (health) $('#mode').textContent = health.paymentMode === 'mock' ? '⚠️ Modo teste'
       : health.paymentMode === 'pix-manual' ? '💚 Pix manual' : '';
   }
 }
+function markSignupStarted() {
+  if (signupStartedSent) return;
+  signupStartedSent = true;
+  analytics.capture('signup_started', { page: 'landing' });
+}
+$('#registerForm').addEventListener('focusin', markSignupStarted);
 $('#registerForm').addEventListener('submit', async (e) => { e.preventDefault();
-  try { await api('/api/auth/register', { method: 'POST', body: JSON.stringify(formData(e.target)) }); msg('Conta criada! Sua loja já está no ar 🎉'); refresh(); }
-  catch (err) { msg(err.message, 'error'); } });
+  markSignupStarted();
+  try {
+    const d = await api('/api/auth/register', { method: 'POST', body: JSON.stringify(formData(e.target)) });
+    analytics.identify(d.user.id, d.store.id);
+    analytics.capture('signup_completed', { store_id: d.store.id, plan: 'gratis' });
+    msg('Conta criada! Sua loja já está no ar 🎉'); refresh();
+  } catch (err) { msg(err.message, 'error'); } });
 $('#loginForm').addEventListener('submit', async (e) => { e.preventDefault();
-  try { await api('/api/auth/login', { method: 'POST', body: JSON.stringify(formData(e.target)) }); msg('Login feito! Bem-vindo de volta 👋'); refresh(); }
-  catch (err) { msg(err.message, 'error'); } });
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify(formData(e.target)) });
+    pendingLoginEvent = true; // dispara no refresh, já identificado
+    msg('Login feito! Bem-vindo de volta 👋'); refresh();
+  } catch (err) { msg(err.message, 'error'); } });
 $('#forgotForm').addEventListener('submit', async (e) => { e.preventDefault();
   try { const d = await api('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify(formData(e.target)) }); msg(d.message); }
   catch (err) { msg(err.message, 'error'); } });
@@ -495,14 +532,32 @@ $('#productForm').addEventListener('submit', async (e) => { e.preventDefault();
       const created = await api('/api/products',
         { method: 'POST', body: JSON.stringify({ ...payload, codes: d.codes || '' }) });
       const stock = Number(created.product.stock_available) || 0;
+      const knownCategories = ['Roblox', 'Free Fire', 'Fortnite', 'Valorant', 'Minecraft',
+        'Gift cards', 'Contas', 'Itens', 'Serviços'];
+      analytics.capture('product_created', {
+        product_id: created.product.id,
+        price_cents: created.product.price_cents,
+        category: knownCategories.includes(created.product.category) ? created.product.category : 'outra',
+        has_image: Boolean(created.product.image_data || created.product.image_url),
+        stock_count: stock,
+      });
       msg(stock ? `Produto cadastrado com ${stock} código(s) em estoque 📦⚡` : 'Produto cadastrado! 📦');
     }
     resetProductForm();
     refresh();
   } catch (err) { msg(err.message, 'error'); } });
 $$('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
+  analytics.capture('plan_checkout_started', { plan: btn.dataset.plan });
   try {
     const d = await api('/api/subscription/checkout', { method: 'POST', body: JSON.stringify({ plan: btn.dataset.plan }) });
+    if (!d.reused) {
+      analytics.capture('payment_request_created', {
+        plan: btn.dataset.plan,
+        mode: d.mode,
+        amount_cents: (d.request && d.request.amountCents)
+          || (d.payment && d.payment.amountCents) || undefined,
+      });
+    }
     msg(d.message);
     if (d.mode === 'pix-manual') { showPixBox(d); loadMyRequests(); } else refresh();
   } catch (err) { msg(err.message, 'error'); } }));
@@ -510,6 +565,9 @@ $('#cancelPlan').addEventListener('click', async () => {
   try { const d = await api('/api/subscription/cancel', { method: 'POST', body: '{}' }); msg(d.message); refresh(); }
   catch (err) { msg(err.message, 'error'); } });
 $('#logout').addEventListener('click', async () => {
-  try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); msg('Você saiu. Até logo! 👋'); showSection('overview'); refresh(); }
-  catch (err) { msg(err.message, 'error'); } });
+  try {
+    await api('/api/auth/logout', { method: 'POST', body: '{}' });
+    analytics.reset();
+    msg('Você saiu. Até logo! 👋'); showSection('overview'); refresh();
+  } catch (err) { msg(err.message, 'error'); } });
 refresh();
