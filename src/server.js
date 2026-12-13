@@ -31,6 +31,7 @@ const APP_URL = (process.env.APP_URL
   || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null)
   || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const GRACE_DAYS = Number(process.env.PAST_DUE_GRACE_DAYS || 5);
+const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
 const db = getDb();
 
 const nowIso = () => new Date().toISOString();
@@ -42,21 +43,51 @@ const PASSWORD_RESET_TTL_MINUTES = 15;
 function log(level, msg, extra = {}) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), level, msg, ...extra }));
 }
+// Headers de segurança em TODA resposta (API e páginas). A CSP libera só o
+// próprio site, o CDN oficial do PostHog e imagens https/data: dos produtos.
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': [
+    "default-src 'self'", "base-uri 'self'", "frame-ancestors 'none'",
+    "form-action 'self'", "object-src 'none'",
+    "script-src 'self' https://us-assets.i.posthog.com https://eu-assets.i.posthog.com",
+    "style-src 'self'", "img-src 'self' data: https:", "font-src 'self' data:",
+    "connect-src 'self' https://us.i.posthog.com https://eu.i.posthog.com https://us-assets.i.posthog.com https://eu-assets.i.posthog.com",
+    "worker-src 'self' blob:", "manifest-src 'self'",
+  ].join('; '),
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
 function sendJson(res, status, obj, headers = {}) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS, ...headers,
+  });
   res.end(body);
 }
 function fail(res, status, error) { sendJson(res, status, { ok: false, error }); }
 async function readBody(req) {
   // Na Vercel o corpo pode já vir lido em req.body; localmente lemos o stream.
   if (req.body !== undefined && req.body !== null && req.body !== '') {
-    return typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('corpo inválido');
+    }
+    return parsed;
   }
   const chunks = []; let size = 0;
   for await (const chunk of req) { size += chunk.length; if (size > 1_500_000) throw new Error('body muito grande'); chunks.push(chunk); }
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('corpo inválido');
+  }
+  return parsed;
 }
 function cookies(req) {
   const out = {};
@@ -102,18 +133,31 @@ async function enforceGrace(storeId) {
   return false;
 }
 
-// Limite simples de tentativas de login. Em serverless vale por instância
-// (não é global) — suficiente para o começo; trocar por algo compartilhado
-// se o abuso aparecer.
-const loginAttempts = new Map();
-function rateLimited(key, limit = 20, windowMs = 10 * 60 * 1000) {
-  const now = Date.now(); const arr = (loginAttempts.get(key) || []).filter((t) => now - t < windowMs);
-  arr.push(now); loginAttempts.set(key, arr);
-  return arr.length > limit;
-}
 function clientIp(req) {
   return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
     || (req.socket && req.socket.remoteAddress) || 'sem-ip';
+}
+// Rate limit compartilhado no banco (vale entre instâncias serverless, ao
+// contrário do Map em memória). A chave vai como hash: IP/e-mail não ficam
+// gravados em texto puro na tabela de controle.
+async function dbRateLimited(bucket, limit, windowMinutes = 10) {
+  const bucketHash = tokenHash(bucket);
+  const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
+  await db.run('INSERT INTO rate_limit_events(bucket_hash,created_at) VALUES (?,?)',
+    bucketHash, nowIso());
+  const row = await db.get(
+    'SELECT COUNT(*) AS c FROM rate_limit_events WHERE bucket_hash=? AND created_at>?',
+    bucketHash, since);
+  // Limpeza ocasional para a tabela não crescer sem fim.
+  if (Math.random() < 0.02) {
+    await db.run('DELETE FROM rate_limit_events WHERE created_at<?',
+      new Date(Date.now() - 24 * 3600 * 1000).toISOString()).catch(() => {});
+  }
+  return Number(row.c) > limit;
+}
+// Honeypot: campo invisível que humano não preenche e robô costuma preencher.
+function honeypotTripped(b) {
+  return Boolean(String((b && b.website) || '').trim());
 }
 
 // ---------- Pix manual (Nubank) ----------
@@ -154,6 +198,15 @@ function publicProduct(pr) {
     id: pr.id, name: pr.name, description: pr.description, category: pr.category,
     imageData: pr.image_data, imageUrl: pr.image_url, priceCents: pr.price_cents,
     stockAvailable: Number(pr.stock_available) || 0,
+  };
+}
+function sellerProduct(pr) {
+  // Resposta enxuta para o painel: só o que a tela usa, sem store_id interno.
+  return {
+    id: pr.id, name: pr.name, description: pr.description, category: pr.category,
+    image_data: pr.image_data, image_url: pr.image_url, price_cents: pr.price_cents,
+    active: pr.active, created_at: pr.created_at,
+    stock_available: Number(pr.stock_available) || 0,
   };
 }
 function orderPixPayload(store, order) {
@@ -234,7 +287,7 @@ function validateProductFields(b, { partial = false } = {}) {
   }
   if (!partial || has('priceCents')) {
     out.priceCents = Math.round(Number(b.priceCents));
-    if (!Number.isFinite(out.priceCents) || out.priceCents < 0) {
+    if (!Number.isFinite(out.priceCents) || out.priceCents < 0 || out.priceCents > 10_000_000) {
       return { error: 'Preço inválido (use centavos, ex.: 1990 = R$ 19,90).' };
     }
   }
@@ -262,6 +315,23 @@ async function handleApi(req, res, url) {
   const method = req.method;
   const p = url.pathname;
 
+  // CSRF: mutação com Origin de outro site é recusada (o cookie SameSite=Lax
+  // já barra o envio cross-site; isto é a segunda camada). Corpo de mutação
+  // precisa ser JSON, o que formulário HTML simples não consegue forjar.
+  if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) {
+    const origin = String(req.headers.origin || '');
+    if (origin) {
+      let originHost = '';
+      try { originHost = new URL(origin).host; } catch { return fail(res, 403, 'Origem inválida.'); }
+      const allowed = new Set([new URL(APP_URL).host, `localhost:${PORT}`, `127.0.0.1:${PORT}`]);
+      if (!allowed.has(originHost)) return fail(res, 403, 'Origem não permitida.');
+    }
+    const contentType = String(req.headers['content-type'] || '');
+    if (contentType && !contentType.includes('application/json')) {
+      return fail(res, 415, 'Envie os dados em JSON.');
+    }
+  }
+
   if (p === '/health' && method === 'GET') {
     try {
       await db.get('SELECT 1 AS ok');
@@ -269,7 +339,7 @@ async function handleApi(req, res, url) {
     } catch (e) { return sendJson(res, 503, { ok: false, error: 'banco indisponível' }); }
   }
   if (p === '/api/plans' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, plans: await db.all('SELECT * FROM plans ORDER BY price_cents') });
+    return sendJson(res, 200, { ok: true, plans: await db.all('SELECT code, name, price_cents, max_products, description FROM plans ORDER BY price_cents') });
   }
   if (p === '/api/public-config' && method === 'GET') {
     // Só configuração pública do navegador (chave pública do PostHog).
@@ -281,11 +351,18 @@ async function handleApi(req, res, url) {
   // ---------- Auth ----------
   if (p === '/api/auth/register' && method === 'POST') {
     const b = await readBody(req);
-    const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
-    const password = String(b.password || ''); const storeName = String(b.storeName || '').trim() || `Loja de ${name}`;
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível concluir o cadastro. Tente novamente.');
+    const name = String(b.name || '').trim().slice(0, 120);
+    const email = String(b.email || '').trim().toLowerCase().slice(0, 254);
+    const password = String(b.password || '');
+    const storeName = (String(b.storeName || '').trim() || `Loja de ${name}`).slice(0, 120);
+    if (await dbRateLimited(`register-ip:${clientIp(req)}`, 20, 60)
+      || await dbRateLimited(`register-email:${email}`, 5, 60)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    }
     if (name.length < 2) return fail(res, 400, 'Informe seu nome.');
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 400, 'E-mail inválido.');
-    if (password.length < 8) return fail(res, 400, 'A senha precisa de pelo menos 8 caracteres.');
+    if (!EMAIL_RE.test(email)) return fail(res, 400, 'E-mail inválido.');
+    if (password.length < 8 || password.length > 128) return fail(res, 400, 'A senha precisa ter de 8 a 128 caracteres.');
     if (await db.get('SELECT id FROM users WHERE email=?', email)) return fail(res, 409, 'Já existe uma conta com esse e-mail.');
     let slug = slugify(storeName); let n = 1;
     while (await db.get('SELECT id FROM stores WHERE slug=?', slug)) slug = `${slugify(storeName)}-${++n}`;
@@ -316,11 +393,18 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/auth/login' && method === 'POST') {
     const b = await readBody(req);
-    const email = String(b.email || '').trim().toLowerCase(); const password = String(b.password || '');
+    const email = String(b.email || '').trim().toLowerCase().slice(0, 254);
+    const password = String(b.password || '').slice(0, 128);
     const ip = clientIp(req);
-    if (rateLimited(`${ip}:${email}`)) return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    if (await dbRateLimited(`login:${ip}:${email}`, 20, 10)
+      || await dbRateLimited(`login-ip:${ip}`, 60, 10)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    }
     const user = await db.get('SELECT * FROM users WHERE email=?', email);
-    if (!user || !verifyPassword(password, user.password_hash)) return fail(res, 401, 'E-mail ou senha incorretos.');
+    // Hash fictício quando o e-mail não existe: o tempo de resposta fica
+    // parecido e não entrega se a conta existe.
+    const stored = user ? user.password_hash : DUMMY_PASSWORD_HASH;
+    if (!verifyPassword(password, stored) || !user) return fail(res, 401, 'E-mail ou senha incorretos.');
     const token = randomToken();
     await db.run('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES (?,?,?)', user.id, tokenHash(token), daysFromNowIso(30));
     return sendJson(res, 200, { ok: true, user: { id: user.id, name: user.name, email: user.email } },
@@ -333,9 +417,12 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/auth/forgot-password' && method === 'POST') {
     const b = await readBody(req);
-    const email = String(b.email || '').trim().toLowerCase();
-    const user = await db.get('SELECT * FROM users WHERE email=?', email);
-    // Resposta sempre igual, para não revelar se o e-mail existe.
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível concluir. Tente novamente.');
+    const email = String(b.email || '').trim().toLowerCase().slice(0, 254);
+    const limited = await dbRateLimited(`forgot-ip:${clientIp(req)}`, 20, 60)
+      || await dbRateLimited(`forgot-email:${email}`, 5, 60);
+    const user = limited ? null : await db.get('SELECT * FROM users WHERE email=?', email);
+    // Resposta sempre igual, para não revelar se o e-mail existe nem se limitou.
     if (user) {
       const token = randomToken(); // 32 bytes aleatórios (crypto.randomBytes)
       await db.transaction(async (tx) => {
@@ -351,8 +438,11 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/auth/reset-password' && method === 'POST') {
     const b = await readBody(req);
-    const token = String(b.token || ''); const password = String(b.password || '');
-    if (password.length < 8) return fail(res, 400, 'A senha precisa de pelo menos 8 caracteres.');
+    const token = String(b.token || '').slice(0, 200); const password = String(b.password || '');
+    if (await dbRateLimited(`reset-ip:${clientIp(req)}`, 20, 10)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    }
+    if (password.length < 8 || password.length > 128) return fail(res, 400, 'A senha precisa ter de 8 a 128 caracteres.');
     const row = await db.get('SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at > ?', tokenHash(token), nowIso());
     if (!row) return fail(res, 400, 'Link inválido ou expirado. Peça um novo.');
     const passwordHash = hashPassword(password);
@@ -394,17 +484,19 @@ async function handleApi(req, res, url) {
       return fail(res, 409, 'Esta loja ainda não configurou o Pix para receber. Volte mais tarde.');
     }
     const b = await readBody(req);
+    if (honeypotTripped(b)) return fail(res, 400, 'Não foi possível concluir o pedido. Tente novamente.');
     const buyerName = String(b.name || '').trim().slice(0, 120);
-    const buyerEmail = String(b.email || '').trim().toLowerCase();
+    const buyerEmail = String(b.email || '').trim().toLowerCase().slice(0, 254);
     const buyerWhatsapp = String(b.whatsapp || '').trim().slice(0, 30) || null;
     if (buyerName.length < 2) return fail(res, 400, 'Informe seu nome.');
     if (!EMAIL_RE.test(buyerEmail)) return fail(res, 400, 'E-mail inválido.');
     if (buyerWhatsapp && !/^\+?[\d\s()-]{8,20}$/.test(buyerWhatsapp)) {
       return fail(res, 400, 'WhatsApp inválido. Use DDD + número.');
     }
-    // Anti-abuso: poucos pedidos por IP/e-mail em 10 minutos (por instância).
-    if (rateLimited(`order:${clientIp(req)}:${store.slug}`, 10)
-      || rateLimited(`order-email:${buyerEmail}:${store.slug}`, 10)) {
+    // Anti-abuso: poucos pedidos por IP/e-mail em 10 minutos (no banco,
+    // vale entre instâncias serverless).
+    if (await dbRateLimited(`order:${clientIp(req)}:${store.slug}`, 10)
+      || await dbRateLimited(`order-email:${buyerEmail}:${store.slug}`, 10)) {
       return fail(res, 429, 'Muitos pedidos em pouco tempo. Aguarde alguns minutos.');
     }
     const product = await db.get(
@@ -464,7 +556,14 @@ async function handleApi(req, res, url) {
   // ---------- Webhook Asaas (sem login; protegido por token quando configurado) ----------
   if (p === '/webhooks/asaas' && method === 'POST') {
     const expected = process.env.ASAAS_WEBHOOK_TOKEN || '';
-    if (expected && req.headers['asaas-access-token'] !== expected) return fail(res, 401, 'token de webhook inválido');
+    // Em produção (ou com Asaas real) o token é obrigatório: sem ele, um
+    // webhook forjado poderia liberar plano. Só o mock local dispensa.
+    const tokenRequired = Boolean(expected) || !asaas.isMock()
+      || process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+    const provided = String(req.headers['asaas-access-token'] || '');
+    const tokenOk = expected && provided.length === expected.length
+      && crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+    if (tokenRequired && !tokenOk) return fail(res, 401, 'token de webhook inválido');
     const b = await readBody(req);
     const eventType = String(b.event || 'UNKNOWN');
     const payment = b.payment || {};
@@ -520,7 +619,7 @@ async function handleApi(req, res, url) {
       paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/store' && method === 'PATCH') {
-    const b = await readBody(req); const name = String(b.name || '').trim();
+    const b = await readBody(req); const name = String(b.name || '').trim().slice(0, 120);
     if (name.length < 2) return fail(res, 400, 'Nome da loja muito curto.');
     await db.run('UPDATE stores SET name=? WHERE id=?', name, user.store_id);
     return sendJson(res, 200, { ok: true, store: { id: user.store_id, name } });
@@ -574,7 +673,7 @@ async function handleApi(req, res, url) {
   if (p === '/api/products' && method === 'GET') {
     const products = await db.all(`SELECT pr.*, (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
       FROM products pr WHERE pr.store_id=? ORDER BY pr.active DESC, pr.id DESC`, user.store_id);
-    return sendJson(res, 200, { ok: true, products });
+    return sendJson(res, 200, { ok: true, products: products.map(sellerProduct) });
   }
   if (p === '/api/products' && method === 'POST') {
     const b = await readBody(req);
@@ -596,13 +695,13 @@ async function handleApi(req, res, url) {
       }
       return id;
     });
-    return sendJson(res, 201, { ok: true, product: await productWithStock(user.store_id, productId) });
+    return sendJson(res, 201, { ok: true, product: sellerProduct(await productWithStock(user.store_id, productId)) });
   }
   const productMatch = p.match(/^\/api\/products\/(\d+)$/);
   if (productMatch && method === 'GET') {
     const product = await productWithStock(user.store_id, Number(productMatch[1]));
     if (!product) return fail(res, 404, 'Produto não encontrado na sua loja.');
-    return sendJson(res, 200, { ok: true, product });
+    return sendJson(res, 200, { ok: true, product: sellerProduct(product) });
   }
   if (productMatch && method === 'PATCH') {
     const productId = Number(productMatch[1]);
@@ -633,7 +732,7 @@ async function handleApi(req, res, url) {
       await db.run(`UPDATE products SET ${sets.join(', ')} WHERE id=? AND store_id=?`,
         ...params, productId, user.store_id);
     }
-    return sendJson(res, 200, { ok: true, product: await productWithStock(user.store_id, productId) });
+    return sendJson(res, 200, { ok: true, product: sellerProduct(await productWithStock(user.store_id, productId)) });
   }
   if (productMatch && method === 'DELETE') {
     const productId = Number(productMatch[1]);
@@ -671,15 +770,16 @@ async function handleApi(req, res, url) {
   }
 
   if (p === '/api/customers' && method === 'GET') {
-    return sendJson(res, 200, { ok: true, customers: await db.all('SELECT * FROM customers WHERE store_id=? ORDER BY id DESC', user.store_id) });
+    return sendJson(res, 200, { ok: true, customers: await db.all('SELECT id, name, email, whatsapp, created_at FROM customers WHERE store_id=? ORDER BY id DESC', user.store_id) });
   }
   if (p === '/api/customers' && method === 'POST') {
     const b = await readBody(req);
-    const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
-    if (name.length < 2 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 400, 'Nome ou e-mail do cliente inválido.');
+    const name = String(b.name || '').trim().slice(0, 120);
+    const email = String(b.email || '').trim().toLowerCase().slice(0, 254);
+    if (name.length < 2 || !EMAIL_RE.test(email)) return fail(res, 400, 'Nome ou e-mail do cliente inválido.');
     const info = await db.run('INSERT INTO customers(store_id,name,email) VALUES (?,?,?) ON CONFLICT(store_id,email) DO NOTHING RETURNING id',
       user.store_id, name, email);
-    const customer = await db.get('SELECT * FROM customers WHERE store_id=? AND email=?', user.store_id, email);
+    const customer = await db.get('SELECT id, name, email, whatsapp, created_at FROM customers WHERE store_id=? AND email=?', user.store_id, email);
     return sendJson(res, Number(info.changes) ? 201 : 200, { ok: true, customer });
   }
   if (p === '/api/orders' && method === 'GET') {
@@ -777,9 +877,9 @@ async function handleApi(req, res, url) {
     const order = await db.transaction(async (tx) => {
       let customerId = null;
       if (b.customerEmail) {
-        const email = String(b.customerEmail).trim().toLowerCase();
+        const email = String(b.customerEmail).trim().toLowerCase().slice(0, 254);
         await tx.run('INSERT INTO customers(store_id,name,email) VALUES (?,?,?) ON CONFLICT(store_id,email) DO NOTHING',
-          user.store_id, String(b.customerName || email), email);
+          user.store_id, String(b.customerName || email).slice(0, 120), email);
         customerId = (await tx.get('SELECT id FROM customers WHERE store_id=? AND email=?', user.store_id, email)).id;
       }
       const lock = db.kind === 'postgres' ? ' FOR UPDATE' : '';
@@ -791,7 +891,8 @@ async function handleApi(req, res, url) {
         user.store_id, product.id, customerId, code ? 'delivered' : 'paid', product.price_cents, code ? code.code : null);
       const orderId = Number(info.lastInsertRowid);
       if (code) await tx.run("UPDATE stock_codes SET status='delivered', delivered_order_id=? WHERE id=?", orderId, code.id);
-      return tx.get('SELECT * FROM orders WHERE id=? AND store_id=?', orderId, user.store_id);
+      return tx.get(`SELECT id, product_id, customer_id, status, total_cents,
+        delivered_code, created_at FROM orders WHERE id=? AND store_id=?`, orderId, user.store_id);
     });
     return sendJson(res, 201, { ok: true, order });
   }
@@ -799,8 +900,14 @@ async function handleApi(req, res, url) {
   // Assinatura / checkout
   if (p === '/api/subscription' && method === 'GET') {
     const sub = await getSubscription(user.store_id);
-    const payments = await db.all('SELECT * FROM payments WHERE store_id=? ORDER BY id DESC LIMIT 20', user.store_id);
-    return sendJson(res, 200, { ok: true, subscription: sub, payments, paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
+    const payments = await db.all(`SELECT id, plan_code, amount_cents, status,
+      invoice_url, due_date, paid_at, created_at FROM payments
+      WHERE store_id=? ORDER BY id DESC LIMIT 20`, user.store_id);
+    return sendJson(res, 200, { ok: true,
+      subscription: { plan: sub.plan_code, planName: sub.plan_name, status: sub.status,
+        priceCents: sub.price_cents, maxProducts: sub.max_products,
+        currentPeriodEnd: sub.current_period_end, graceUntil: sub.grace_until },
+      payments, paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/subscription/checkout' && method === 'POST') {
     const b = await readBody(req);
@@ -923,7 +1030,8 @@ async function handleApi(req, res, url) {
   }
 
   // Inspeção da outbox só fora de produção (para testar e-mails localmente).
-  if (p === '/api/dev/outbox' && method === 'GET' && process.env.NODE_ENV !== 'production') {
+  if (p === '/api/dev/outbox' && method === 'GET' && !process.env.VERCEL
+      && ['development', 'test'].includes(process.env.NODE_ENV || 'development')) {
     return sendJson(res, 200, { ok: true, emails: await db.all('SELECT * FROM email_outbox ORDER BY id DESC LIMIT 50') });
   }
 
@@ -954,18 +1062,22 @@ async function handler(req, res) {
       }
       const page = storePageMatch ? 'store.html' : 'order.html';
       const full = path.join(__dirname, '..', 'public', found ? page : 'not-found.html');
-      res.writeHead(found ? 200 : 404, { 'Content-Type': MIME['.html'] });
+      res.writeHead(found ? 200 : 404, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
       return res.end(fs.readFileSync(full));
     }
     // Estáticos: na Vercel quem serve é a CDN (public/); este caminho é o
     // do servidor local/Render.
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404); return res.end('Não encontrado'); }
+    if (!['index.html', 'styles.css', 'analytics.js', 'app.js', 'store.js', 'order.js'].includes(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end('Não encontrado'); }
     const full = path.join(__dirname, '..', 'public', file);
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)], ...SECURITY_HEADERS });
     return res.end(fs.readFileSync(full));
   } catch (err) {
-    log('error', 'request_failed', { path: url.pathname, error: String(err.message || err) });
+    // Nunca logar token de pedido/reset que possa estar no caminho.
+    log('error', 'request_failed', {
+      path: url.pathname.replace(/^\/pedido\/[^/]+/, '/pedido/[token]'),
+      error: String(err.message || err).slice(0, 300),
+    });
     if (!res.headersSent) return fail(res, 500, 'Erro interno. Tente novamente.');
     return res.end();
   }

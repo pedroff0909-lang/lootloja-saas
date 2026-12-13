@@ -212,6 +212,42 @@ Isso não exige abrir CNPJ/empresa agora; formalização é uma decisão
 separada. E nada aqui promete renda: os preços dos planos são hipótese até
 vendedores reais pagarem.
 
+## Segurança (auditoria dos 20 itens, 2026-12-12)
+
+- **Segredos só no servidor**: `DATABASE_URL`, `ASAAS_API_KEY`,
+  `ASAAS_WEBHOOK_TOKEN`, `RESEND_API_KEY`, `PIX_KEY` e `ADMIN_EMAILS` vivem
+  em variáveis de ambiente; o front só recebe a chave pública do PostHog
+  (`phc_...`, pública por design) via `/api/public-config`. `.env*` fora do
+  Git (só `.env.example` com placeholders). Nenhuma chave anon/public do
+  Supabase é usada: o banco só é acessado pelo servidor.
+- **RLS** ligado em todas as tabelas do Postgres, sem policies públicas; o
+  isolamento entre lojas é o filtro `store_id` em toda consulta do servidor.
+- **Senhas** com scrypt + salt aleatório; tokens de sessão/reset/pedido
+  guardados só como hash SHA-256. Cookie de sessão `HttpOnly`, `SameSite=Lax`,
+  `Secure` em produção, 30 dias. Toda autorização é conferida no servidor.
+- **Rate limit no banco** (`rate_limit_events`, chave como hash) para login,
+  cadastro, recuperação de senha e pedidos públicos — vale entre instâncias
+  serverless. **Honeypot** invisível nos formulários públicos de cadastro,
+  recuperação e compra.
+- **Queries parametrizadas** em tudo; validação de tipo/tamanho/formato no
+  servidor; endpoints só aceitam campos permitidos (sem mass assignment);
+  respostas de API enxutas, sem hash de senha/token; erros sem stack trace e
+  logs sem senha/token/chave Pix/código.
+- **Upload de imagem** só data URL jpeg/png/webp até 400 KB com magic bytes
+  conferidos. **Security headers** (CSP compatível com PostHog, nosniff,
+  frame-ancestors, Referrer-Policy, Permissions-Policy, HSTS) no servidor e
+  no `vercel.json`. HTTPS é forçado pela Vercel.
+- **Webhook do Asaas** exige `ASAAS_WEBHOOK_TOKEN` em produção/com Asaas
+  real; só o mock local dispensa.
+- **Códigos de estoque em repouso**: ficam em texto no banco porque precisam
+  ser entregues ao comprador exatamente como foram cadastrados. Proteções
+  atuais: acesso só pelo servidor, RLS sem policy pública, máscara no
+  PostHog e nunca aparecem em log/resposta pública antes da entrega.
+  Evolução futura: criptografia em envelope com chave fora do banco.
+- **Dependências**: só `pg` e `qrcode-generator`, do registro oficial npm,
+  versões travadas no `package-lock.json` com integrity hash.
+
+
 ## Estrutura
 
 ```

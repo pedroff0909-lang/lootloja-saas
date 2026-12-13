@@ -557,6 +557,86 @@ async function main() {
     }
 
 
+
+    // ---------- Auditoria de segurança (20 itens) ----------
+    {
+      const home = await fetch(`${base}/`);
+      const csp = home.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes("default-src 'self'") && csp.includes('us-assets.i.posthog.com')
+        && csp.includes("frame-ancestors 'none'"), 'CSP presente e compatível com PostHog');
+      assert.strictEqual(home.headers.get('x-content-type-options'), 'nosniff');
+      assert.strictEqual(home.headers.get('x-frame-options'), 'DENY');
+      assert.ok((home.headers.get('strict-transport-security') || '').includes('max-age='));
+      assert.ok(home.headers.get('referrer-policy'));
+      assert.ok(home.headers.get('permissions-policy'));
+      const healthRes = await fetch(`${base}/health`);
+      assert.ok(healthRes.headers.get('content-security-policy'), 'API também tem headers');
+      ok('security headers (CSP, nosniff, frame, HSTS, referrer, permissions)');
+
+      // Honeypot: robô que preenche o campo invisível não cria conta nem pedido.
+      const bot = client();
+      r = await bot('/api/auth/register', post({ name: 'Robo Teste', storeName: 'Loja Robo',
+        email: `robo-${run}@teste.com`, password: 'senha-do-robo-123', website: 'https://spam.example' }));
+      assert.strictEqual(r.status, 400, 'honeypot barra cadastro de robô');
+      r = await comprador(`/api/public/stores/${slugAna}/orders`, post({ productId: 1,
+        name: 'Robo Comprador', email: `robo-compra-${run}@teste.com`, website: 'spam' }));
+      assert.strictEqual(r.status, 400, 'honeypot barra pedido de robô');
+      ok('honeypot anti-robô no cadastro e na compra pública');
+
+      // Mass assignment: cliente não seta plano, loja, status nem preço do plano.
+      const eve = client();
+      const EVE = `eve-${run}@teste.com`;
+      r = await eve('/api/auth/register', post({ name: 'Eve Teste', storeName: 'Loja da Eve',
+        email: EVE, password: 'senha-da-eve-123', plan: 'pro', plan_code: 'pro',
+        status: 'active', store_id: 1, isAdmin: true }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual((await eve('/api/me')).data.subscription.plan, 'gratis',
+        'cadastro não aceita plano injetado');
+      r = await eve('/api/products', post({ name: 'Produto Eve', priceCents: 1500,
+        store_id: 1, storeId: 1, status: 'delivered', price_cents: 1 }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.product.price_cents, 1500, 'preço vem do campo permitido');
+      assert.ok(!('store_id' in r.data.product), 'produto sem store_id interno');
+      const eveProductId = r.data.product.id;
+      r = await eve(`/api/products/${eveProductId}`, { method: 'PATCH',
+        body: JSON.stringify({ store_id: 1, price_cents: 1, delivered_code: 'x' }) });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.data.product.price_cents, 1500, 'PATCH ignora campos não permitidos');
+      ok('mass assignment recusado (plano, loja, status e preço não são injetáveis)');
+
+      // Respostas enxutas: nada de hash de senha/token nem ids internos.
+      r = await eve('/api/subscription');
+      assert.ok(!JSON.stringify(r.data).includes('password_hash'));
+      assert.ok(!('provider_customer_id' in (r.data.subscription || {})));
+      assert.ok(!JSON.stringify(r.data).includes('provider_subscription_id'));
+      r = await eve('/api/orders', post({ productId: eveProductId }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.ok(!('access_token_hash' in r.data.order), 'pedido sem hash do token');
+      assert.ok(!('pix_payload' in r.data.order));
+      const plansRes = await (await fetch(`${base}/api/plans`)).json();
+      assert.ok(plansRes.plans.every((pl) => !('created_at' in pl)), 'planos enxutos');
+      ok('respostas de API enxutas, sem hash de senha/token');
+
+      // CSRF: mutação com Origin de outro site é recusada.
+      r = await rawPost('/api/auth/login', { email: EVE, password: 'senha-da-eve-123' },
+        { Origin: 'https://site-malicioso.example' });
+      assert.strictEqual(r.status, 403, 'Origin estranha é recusada');
+      ok('CSRF: Origin de outro site recusada em mutação');
+
+      // Rate limit no banco: login repetido com e-mail único estoura o limite.
+      let lastStatus = 0;
+      for (let i = 0; i < 22; i++) {
+        const attempt = await fetch(`${base}/api/auth/login`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: `brute-${run}@teste.com`, password: 'senha-errada-123' }),
+        });
+        lastStatus = attempt.status;
+        await attempt.text();
+      }
+      assert.strictEqual(lastStatus, 429, 'login repetido recebe 429');
+      ok('rate limit de login (contagem no banco, vale entre instâncias)');
+    }
+
     // ---------- Pix manual (segunda instância, mesma base, PIX_KEY fictícia) ----------
     const pixPort = port + 1000;
     const pixBase = `http://127.0.0.1:${pixPort}`;

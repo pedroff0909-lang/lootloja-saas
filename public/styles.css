@@ -432,3 +432,6 @@ input:focus{outline:none;border-color:var(--neon);box-shadow:0 0 0 4px rgba(34,2
 .store-tools select:focus,.checkout-box textarea:focus{
   outline:none;border-color:var(--neon);box-shadow:0 0 0 4px rgba(34,255,154,.18);
 }
+
+/* Honeypot anti-robô: invisível para humanos, presente no HTML. */
+.hp-field{position:absolute!important;left:-9999px!important;top:auto;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none}

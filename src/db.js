@@ -202,6 +202,12 @@ const SQLITE_SCHEMA = `
     decided_by TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_payment_requests_store ON payment_requests(store_id, status);
+  CREATE TABLE IF NOT EXISTS rate_limit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
 `;
 
 function createSqliteDb(dbPath = DB_PATH) {
@@ -460,6 +466,12 @@ const PG_SCHEMA = `
     decided_by text
   );
   CREATE INDEX IF NOT EXISTS idx_payment_requests_store ON payment_requests(store_id, status);
+  CREATE TABLE IF NOT EXISTS rate_limit_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    bucket_hash text NOT NULL,
+    created_at timestamptz NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
 `;
 
 // RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
@@ -483,6 +495,7 @@ const PG_RLS = `
   ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
 `;
 
 function toPgPlaceholders(sql) {

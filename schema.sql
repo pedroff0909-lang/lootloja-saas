@@ -221,6 +221,13 @@ INSERT INTO plans(code,name,price_cents,max_products,description) VALUES
 ON CONFLICT (code) DO NOTHING;
 
 -- RLS ligado em tudo, sem políticas públicas (ver cabeçalho).
+CREATE TABLE IF NOT EXISTS rate_limit_events (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  bucket_hash text NOT NULL,
+  created_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_events(bucket_hash, created_at);
+
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE stores ENABLE ROW LEVEL SECURITY;
   ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
@@ -237,3 +244,4 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE email_outbox ENABLE ROW LEVEL SECURITY;
   ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
