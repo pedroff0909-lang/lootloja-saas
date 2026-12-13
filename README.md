@@ -176,7 +176,7 @@ demais), com validação de plano/dias/origem no servidor e rate limit.
 
 Cada loja tem uma página pública em **`/loja/<slug>`** (link visível no
 painel, com copiar/compartilhar no WhatsApp). O vendedor configura a
-**chave Pix da loja** em **Config.** (chave, nome e cidade do recebedor);
+**chave Pix da loja** em **Conta → Pix da loja** (chave, nome e cidade do recebedor);
 sem isso, a página mostra os produtos, mas a compra fica indisponível.
 
 Fluxo da venda: comprador escolhe o produto, informa nome/e-mail (WhatsApp
@@ -190,6 +190,52 @@ entrega nada; estoque zerado na confirmação dá erro claro sem entregar.
 O código de estoque só é consumido na confirmação, nunca na criação do
 pedido. Na Vercel, os rewrites `/loja/*` e `/pedido/*` caem na função
 (`vercel.json`); slug/token inexistente responde 404 amigável.
+
+## Conta, carteira, verificação e vitrine (pacote marketplace)
+
+Menu do painel (mobile-first): **Início, Produtos, Pedidos, Carteira,
+Conta** (+ **Admin** só para `ADMIN_EMAILS`). Planos ficam acessíveis pelo
+Início e por Conta → Perfil.
+
+- **Conta → Perfil**: nome da loja, logo/foto (upload comprimido no
+  navegador, mesmas validações de imagem do produto, ou URL), descrição
+  pública, link público (copiar/WhatsApp) e código da loja. Nome, logo,
+  descrição e selo aparecem no topo da loja pública.
+- **Conta → Pix da loja**: chave Pix que recebe as vendas (como antes).
+- **Carteira**: total vendido, hoje (dia em America/Sao_Paulo), 7 e 30
+  dias, pedidos pendentes e ticket médio — **só pedidos entregues contam**
+  como venda. É só resumo: o dinheiro cai direto no Pix do vendedor, o
+  LootLoja não segura saldo. Abaixo, **Minhas vendas** lista as concluídas.
+- **Conta → Verificação**: o vendedor solicita o selo ✓ (sem coletar
+  documento); o admin aprova/recusa em **Admin → Verificações**, com
+  registro em `store_verifications` (RLS) + auditoria. Loja verificada
+  mostra o selo na loja pública e no painel.
+- **Conta → Segurança**: e-mail da conta, plano/status e troca de senha
+  logado (senha atual + nova; invalida as outras sessões e links de reset,
+  mantém a atual, avisa por e-mail).
+- **Conta → Suporte**: contato por `SUPPORT_WHATSAPP` (DDI+DDD, só
+  números) e/ou `SUPPORT_EMAIL` nas env vars, com FAQ curta. Sem
+  configuração, mostra só a FAQ e avisa que o contato não foi configurado.
+
+Loja pública do comprador (sem cadastro):
+
+- **Favoritos** ♡ nos produtos, salvos no navegador (`localStorage`, por
+  loja) com filtro "Favoritos (n)".
+- **Destaques** ⭐: o vendedor marca no cadastro/edição do produto.
+  Limite por plano efetivo: **Grátis 1, Pro 5, Loja ilimitado** (plano
+  vencido vale o limite do Grátis para marcar novos; destaques já
+  marcados continuam visíveis). Seção "Destaques" no topo da vitrine.
+- **Oferta do dia** 🔥: preço promocional menor que o normal, com
+  validade de até 30 dias. A vitrine mostra preço antigo riscado e
+  contagem regressiva; **o servidor cobra o preço promocional só enquanto
+  válido** e volta ao normal sozinho após vencer.
+- **Ordenação**: destaques (padrão), mais recentes, mais buscados, menor
+  e maior preço (`?sort=featured|recent|views|price_asc|price_desc`).
+- **Mais buscados**: contador de visualizações por produto quando o card
+  aparece na tela; o mesmo IP só conta 1 vez por produto por hora
+  (anti-inflação, chave como hash, sem dado pessoal). Eventos PostHog
+  novos, sem PII: `favorite_added`, `favorite_removed`, `product_viewed`
+  (só quando a visualização contou).
 
 ## Monitoramento com PostHog (analytics, erros e sessão)
 

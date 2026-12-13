@@ -35,45 +35,166 @@ let storeInfo = null;
 let productsCache = [];
 let selectedProduct = null;
 
+/* Favoritos: só no navegador do comprador (localStorage), sem cadastro. */
+const favoritesKey = `lootloja:favorites:${slug}`;
+let favoritesOnly = false;
+function loadFavorites() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(favoritesKey) || '[]');
+    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch { return new Set(); }
+}
+let favorites = loadFavorites();
+function saveFavorites() {
+  try { localStorage.setItem(favoritesKey, JSON.stringify([...favorites])); } catch { /* navegador sem storage */ }
+  $('#favoritesCount').textContent = favorites.size;
+}
+function toggleFavorite(productId) {
+  const id = String(productId);
+  if (favorites.has(id)) {
+    favorites.delete(id);
+    analytics.capture('favorite_removed', { store_slug: slug, product_id: Number(productId) });
+    msg('Removido dos favoritos.');
+  } else {
+    favorites.add(id);
+    analytics.capture('favorite_added', { store_slug: slug, product_id: Number(productId) });
+    msg('Salvo nos favoritos ♡');
+  }
+  saveFavorites();
+  renderProducts();
+}
+$('#favoritesToggle').addEventListener('click', () => {
+  favoritesOnly = !favoritesOnly;
+  $('#favoritesToggle').setAttribute('aria-pressed', String(favoritesOnly));
+  $('#favoritesToggle').classList.toggle('active-toggle', favoritesOnly);
+  renderProducts();
+});
+
+function promoCountdown(endsAt) {
+  const ms = new Date(endsAt).getTime() - Date.now();
+  if (ms <= 0) return 'terminando…';
+  const totalMinutes = Math.floor(ms / 60000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `termina em ${days}d ${hours}h`;
+  if (hours > 0) return `termina em ${hours}h ${minutes}min`;
+  return `termina em ${Math.max(1, minutes)}min`;
+}
+function productCard(p) {
+  const src = safeImageSrc(p);
+  const stock = Number(p.stockAvailable) || 0;
+  const canBuy = storeInfo.pixConfigured && stock > 0;
+  const isFavorite = favorites.has(String(p.id));
+  return `
+  <li class="product-card store-card" data-product-card="${escapeHtml(p.id)}">
+    ${src
+      ? `<img class="product-photo ph-no-capture" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
+      : '<span class="product-photo placeholder" aria-hidden="true">🎁</span>'}
+    <button type="button" class="favorite-btn${isFavorite ? ' is-favorite' : ''}"
+      data-favorite="${escapeHtml(p.id)}" aria-pressed="${isFavorite}"
+      aria-label="${isFavorite ? 'Remover dos favoritos' : 'Salvar nos favoritos'}: ${escapeHtml(p.name)}">${isFavorite ? '♥' : '♡'}</button>
+    <div class="product-info">
+      <div class="product-head">
+        <strong>${escapeHtml(p.name)}</strong>
+        <span class="product-price">${p.isPromo
+          ? `<s class="old-price">${brl(p.originalPriceCents)}</s> ${brl(p.priceCents)}`
+          : brl(p.priceCents)}</span>
+      </div>
+      <div class="product-tags">
+        ${p.featured ? '<span class="chip featured-chip">⭐ Destaque</span>' : ''}
+        ${p.isPromo ? `<span class="chip promo-chip">🔥 Oferta do dia · <span data-promo-countdown="${escapeHtml(p.promoEndsAt)}">${escapeHtml(promoCountdown(p.promoEndsAt))}</span></span>` : ''}
+        ${p.category ? `<span class="chip">${escapeHtml(p.category)}</span>` : ''}
+        ${stock > 0
+          ? `<span class="chip stock-chip">⚡ ${stock} em estoque</span>`
+          : '<span class="chip paused-chip">Esgotado</span>'}
+        ${Number(p.viewsCount) ? `<span class="chip">👁 ${escapeHtml(p.viewsCount)}</span>` : ''}
+      </div>
+      ${p.description ? `<p class="product-desc">${escapeHtml(p.description)}</p>` : ''}
+      <button type="button" class="btn-primary buy-btn" data-buy="${escapeHtml(p.id)}" ${canBuy ? '' : 'disabled'}>
+        ${stock <= 0 ? 'Esgotado' : storeInfo.pixConfigured ? 'Comprar via Pix' : 'Compra indisponível'}
+      </button>
+    </div>
+  </li>`;
+}
+function sortProducts(list) {
+  const sort = $('#sortFilter').value;
+  const byIdDesc = (a, b) => b.id - a.id;
+  const sorted = [...list];
+  if (sort === 'recent') sorted.sort(byIdDesc);
+  else if (sort === 'views') sorted.sort((a, b) => b.viewsCount - a.viewsCount || byIdDesc(a, b));
+  else if (sort === 'price_asc') sorted.sort((a, b) => a.priceCents - b.priceCents || byIdDesc(a, b));
+  else if (sort === 'price_desc') sorted.sort((a, b) => b.priceCents - a.priceCents || byIdDesc(a, b));
+  else sorted.sort((a, b) => Number(b.featured) - Number(a.featured) || byIdDesc(a, b));
+  return sorted;
+}
+/* Visualização ("mais buscados"): conta quando o card aparece na tela, uma
+   vez por visita; o servidor ainda deduplica por IP por 1 hora. */
+const viewedThisVisit = new Set();
+let viewObserver = null;
+function trackProductViews(root) {
+  const cards = root.querySelectorAll('[data-product-card]');
+  const send = (productId) => {
+    if (viewedThisVisit.has(String(productId))) return;
+    viewedThisVisit.add(String(productId));
+    api(`/api/public/stores/${encodeURIComponent(slug)}/products/${productId}/view`,
+      { method: 'POST', body: '{}' })
+      .then((d) => {
+        const product = productsCache.find((x) => String(x.id) === String(productId));
+        if (product && d.viewsCount !== undefined) product.viewsCount = d.viewsCount;
+        if (d.counted) {
+          analytics.capture('product_viewed', { store_slug: slug, product_id: Number(productId) });
+        }
+      })
+      .catch(() => { /* contador é opcional; a loja segue normal */ });
+  };
+  if (!('IntersectionObserver' in window)) { cards.forEach((c) => send(c.dataset.productCard)); return; }
+  if (!viewObserver) {
+    viewObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          send(entry.target.dataset.productCard);
+          viewObserver.unobserve(entry.target);
+        }
+      }
+    }, { threshold: 0.4 });
+  }
+  cards.forEach((c) => viewObserver.observe(c));
+}
+function bindCards(root) {
+  root.querySelectorAll('[data-buy]').forEach((btn) =>
+    btn.addEventListener('click', () => startCheckout(btn.dataset.buy)));
+  root.querySelectorAll('[data-favorite]').forEach((btn) =>
+    btn.addEventListener('click', () => toggleFavorite(btn.dataset.favorite)));
+  trackProductViews(root);
+}
 function renderProducts() {
   const query = $('#searchInput').value.trim().toLowerCase();
   const category = $('#categoryFilter').value;
-  const visible = productsCache.filter((p) =>
-    (!category || p.category === category)
-    && (!query || `${p.name} ${p.description || ''} ${p.category || ''}`.toLowerCase().includes(query)));
-  $('#storeProducts').innerHTML = visible.length ? visible.map((p) => {
-    const src = safeImageSrc(p);
-    const stock = Number(p.stockAvailable) || 0;
-    const canBuy = storeInfo.pixConfigured && stock > 0;
-    return `
-    <li class="product-card store-card">
-      ${src
-        ? `<img class="product-photo ph-no-capture" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
-        : '<span class="product-photo placeholder" aria-hidden="true">🎁</span>'}
-      <div class="product-info">
-        <div class="product-head">
-          <strong>${escapeHtml(p.name)}</strong>
-          <span class="product-price">${brl(p.priceCents)}</span>
-        </div>
-        <div class="product-tags">
-          ${p.category ? `<span class="chip">${escapeHtml(p.category)}</span>` : ''}
-          ${stock > 0
-            ? `<span class="chip stock-chip">⚡ ${stock} em estoque</span>`
-            : '<span class="chip paused-chip">Esgotado</span>'}
-        </div>
-        ${p.description ? `<p class="product-desc">${escapeHtml(p.description)}</p>` : ''}
-        <button type="button" class="btn-primary buy-btn" data-buy="${escapeHtml(p.id)}" ${canBuy ? '' : 'disabled'}>
-          ${stock <= 0 ? 'Esgotado' : storeInfo.pixConfigured ? 'Comprar via Pix' : 'Compra indisponível'}
-        </button>
-      </div>
-    </li>`;
-  }).join('')
-    : `<li class="empty-state"><span class="empty-icon" aria-hidden="true">🔍</span>
-         <strong>Nenhum produto encontrado</strong>
-         Tente outra busca ou categoria.</li>`;
-  $('#storeProducts').querySelectorAll('[data-buy]').forEach((btn) =>
-    btn.addEventListener('click', () => startCheckout(btn.dataset.buy)));
+  const visible = sortProducts(productsCache.filter((p) =>
+    (!favoritesOnly || favorites.has(String(p.id)))
+    && (!category || p.category === category)
+    && (!query || `${p.name} ${p.description || ''} ${p.category || ''}`.toLowerCase().includes(query))));
+  const filtering = favoritesOnly || Boolean(query) || Boolean(category);
+  const highlights = filtering ? [] : sortProducts(productsCache.filter((p) => p.featured));
+  const highlightsSection = $('#highlightsSection');
+  highlightsSection.hidden = !highlights.length;
+  if (highlights.length) {
+    $('#highlightProducts').innerHTML = highlights.map(productCard).join('');
+    bindCards($('#highlightProducts'));
+  }
+  $('#storeProducts').innerHTML = visible.length ? visible.map(productCard).join('')
+    : `<li class="empty-state"><span class="empty-icon" aria-hidden="true">${favoritesOnly ? '♡' : '🔍'}</span>
+         <strong>${favoritesOnly ? 'Nenhum favorito ainda' : 'Nenhum produto encontrado'}</strong>
+         ${favoritesOnly ? 'Toque no coração de um produto para salvar aqui.' : 'Tente outra busca ou categoria.'}</li>`;
+  bindCards($('#storeProducts'));
 }
+/* Contagem regressiva das ofertas, atualizada a cada minuto. */
+setInterval(() => {
+  document.querySelectorAll('[data-promo-countdown]').forEach((el) => {
+    el.textContent = promoCountdown(el.dataset.promoCountdown);
+  });
+}, 60000);
 
 function startCheckout(productId) {
   selectedProduct = productsCache.find((p) => String(p.id) === String(productId));
@@ -96,6 +217,7 @@ $('#checkoutCancel').addEventListener('click', () => {
 });
 $('#searchInput').addEventListener('input', renderProducts);
 $('#categoryFilter').addEventListener('change', renderProducts);
+$('#sortFilter').addEventListener('change', renderProducts);
 
 $('#checkoutForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -154,6 +276,17 @@ async function loadStore() {
     productsCache = d.products;
     document.title = `${storeInfo.name} — LootLoja`;
     $('#storeName').textContent = storeInfo.name;
+    $('#storeVerified').hidden = !storeInfo.verified;
+    const logoSrc = safeImageSrc({ imageData: storeInfo.logoData, imageUrl: storeInfo.logoUrl });
+    if (logoSrc) {
+      $('#storeLogo').innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="Logo de ${escapeHtml(storeInfo.name)}">`;
+      $('#storeLogo').hidden = false;
+    }
+    if (storeInfo.description) {
+      $('#storeDescription').textContent = storeInfo.description;
+      $('#storeDescription').hidden = false;
+    }
+    saveFavorites();
     $('#pixWarning').hidden = storeInfo.pixConfigured;
     analytics.capture('store_viewed', {
       store_slug: storeInfo.slug, product_count: productsCache.length,

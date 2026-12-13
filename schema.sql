@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS users (
     pix_key text,
     pix_receiver_name text,
     pix_receiver_city text,
+    logo_data text,
+    logo_url text,
+    description text NOT NULL DEFAULT '',
+    verification_status text NOT NULL DEFAULT 'none'
+      CHECK (verification_status IN ('none','pending','verified','rejected')),
     created_at timestamptz NOT NULL DEFAULT now()
   );
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_key text;
@@ -47,6 +52,10 @@ CREATE TABLE IF NOT EXISTS users (
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
   -- Código público da loja (LL-XXXXXX), gerado pelo app também para lojas antigas.
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS code text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_data text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS verification_status text NOT NULL DEFAULT 'none';
   CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -100,6 +109,10 @@ CREATE TABLE IF NOT EXISTS users (
     image_data text,
     image_url text,
     price_cents integer NOT NULL CHECK (price_cents >= 0),
+    featured boolean NOT NULL DEFAULT false,
+    promo_price_cents integer CHECK (promo_price_cents IS NULL OR promo_price_cents >= 0),
+    promo_ends_at timestamptz,
+    views_count integer NOT NULL DEFAULT 0,
     active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now()
   );
@@ -108,6 +121,10 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE products ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '';
 ALTER TABLE products ADD COLUMN IF NOT EXISTS image_data text;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS featured boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_price_cents integer;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_ends_at timestamptz;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS views_count integer NOT NULL DEFAULT 0;
   CREATE TABLE IF NOT EXISTS stock_codes (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -247,6 +264,18 @@ CREATE TABLE IF NOT EXISTS plan_activations (
 );
 CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
 
+-- Verificação da loja (solicitação do vendedor + decisão do admin, sem documento).
+CREATE TABLE IF NOT EXISTS store_verifications (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz,
+  decided_by_email text
+);
+CREATE INDEX IF NOT EXISTS idx_store_verifications_status ON store_verifications(status, id);
+CREATE INDEX IF NOT EXISTS idx_store_verifications_store ON store_verifications(store_id, id DESC);
+
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE stores ENABLE ROW LEVEL SECURITY;
   ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
@@ -265,3 +294,4 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE store_verifications ENABLE ROW LEVEL SECURITY;

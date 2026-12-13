@@ -52,8 +52,9 @@ function showSection(name) {
   });
   $$('[data-panel]').forEach((sec) => { sec.hidden = sec.dataset.panel !== name; });
   if (name === 'orders') loadOrders();
-  if (name === 'settings') loadSettings();
-  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); }
+  if (name === 'wallet') loadWallet();
+  if (name === 'settings') { loadSettings(); loadVerification(); loadSupport(); }
+  if (name === 'admin') { loadAdminRequests(); loadAdminStores(); loadAdminVerifications(); }
 }
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
@@ -86,10 +87,15 @@ function renderProducts(products) {
       <div class="product-info">
         <div class="product-head">
           <strong>${escapeHtml(p.name)}</strong>
-          <span class="product-price">${brl(p.price_cents)}</span>
+          <span class="product-price">${p.is_promo
+            ? `<s class="old-price">${brl(p.price_cents)}</s> ${brl(p.effective_price_cents)}`
+            : brl(p.price_cents)}</span>
         </div>
         <div class="product-tags">
           ${p.category ? `<span class="chip">${escapeHtml(p.category)}</span>` : ''}
+          ${p.featured ? '<span class="chip featured-chip">⭐ Destaque</span>' : ''}
+          ${p.is_promo ? `<span class="chip promo-chip">🔥 Oferta até ${escapeHtml(fmtDateTime(p.promo_ends_at))}</span>` : ''}
+          ${Number(p.views_count) ? `<span class="chip">👁 ${escapeHtml(p.views_count)} visualizações</span>` : ''}
           ${isActive(p) ? '' : '<span class="chip paused-chip">⏸ Pausado</span>'}
         </div>
         ${p.description ? `<p class="product-desc">${escapeHtml(p.description)}</p>` : ''}
@@ -245,6 +251,12 @@ function startEdit(id) {
   form.elements.name.value = p.name || '';
   form.elements.price.value = (Number(p.price_cents) / 100).toFixed(2).replace('.', ',');
   form.elements.description.value = p.description || '';
+  form.elements.featured.checked = Boolean(p.featured);
+  form.elements.promoPrice.value = p.promo_price_cents !== null && p.promo_price_cents !== undefined
+    ? (Number(p.promo_price_cents) / 100).toFixed(2).replace('.', ',') : '';
+  form.elements.promoEndsAt.value = p.promo_ends_at
+    ? new Date(new Date(p.promo_ends_at).getTime()
+        - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
   const select = $('#categorySelect');
   const known = [...select.options].some((o) => o.value === p.category);
   if (p.category && known) select.value = p.category;
@@ -344,7 +356,7 @@ let currentStoreCode = '';
 function renderStoreCode(code) {
   if (!code) return;
   currentStoreCode = code;
-  for (const id of ['#storeCodeOverview', '#storeCodeSettings']) {
+  for (const id of ['#storeCodeOverview', '#storeCodeSettings', '#storeCodeProfile']) {
     const el = $(id); if (el) el.textContent = code;
   }
 }
@@ -389,6 +401,7 @@ function showAdminTab(name) {
   $$('[data-admin-panel]').forEach((panel) => { panel.hidden = panel.dataset.adminPanel !== name; });
   if (name === 'stores') loadAdminStores();
   if (name === 'approvals') loadAdminRequests();
+  if (name === 'verifications') loadAdminVerifications();
 }
 $$('[data-admin-tab]').forEach((tab) =>
   tab.addEventListener('click', () => showAdminTab(tab.dataset.adminTab)));
@@ -412,7 +425,7 @@ function renderAdminStores(stores) {
   el.innerHTML = stores.length ? stores.map((st) => `
     <article class="request-card admin-store-card">
       <div class="admin-store-head">
-        <strong>${escapeHtml(st.name)}</strong>
+        <strong>${escapeHtml(st.name)}${st.verified ? ' ✓' : ''}</strong>
         <span class="status-chip ${escapeHtml(st.status)}">${escapeHtml(adminStatusLabel[st.status] || st.status)}</span>
       </div>
       <div class="admin-store-meta">
@@ -552,6 +565,7 @@ async function loadSettings() {
     form.elements.pixReceiverName.value = d.store.pixReceiverName || '';
     form.elements.pixReceiverCity.value = d.store.pixReceiverCity || '';
     renderStoreCode(d.store.code);
+    renderProfile(d.store);
     renderStoreLink();
   } catch { /* painel segue sem configurações carregadas */ }
 }
@@ -610,6 +624,195 @@ async function loadOrders() {
 }
 
 
+
+/* ----- Conta: perfil, verificação, segurança, suporte ----- */
+function showAccountTab(name) {
+  $$('[data-account-tab]').forEach((tab) => {
+    const active = tab.dataset.accountTab === name;
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+  });
+  $$('[data-account-panel]').forEach((panel) => { panel.hidden = panel.dataset.accountPanel !== name; });
+  if (name === 'verification') loadVerification();
+  if (name === 'support') loadSupport();
+}
+$$('[data-account-tab]').forEach((tab) =>
+  tab.addEventListener('click', () => showAccountTab(tab.dataset.accountTab)));
+
+let currentLogoData = null;
+let logoRemoved = false;
+function renderProfile(store) {
+  if (!store) return;
+  const form = $('#profileForm');
+  form.elements.name.value = store.name || '';
+  form.elements.description.value = store.description || '';
+  form.elements.logoUrl.value = store.logoUrl || '';
+  currentLogoData = store.logoData || null;
+  logoRemoved = false;
+  $('#profileStoreName').textContent = store.name || 'Sua loja';
+  $('#profileVerified').hidden = !store.verified;
+  $('#verifiedBadge').hidden = !store.verified;
+  const src = safeImageSrc({ image_data: store.logoData, image_url: store.logoUrl });
+  const preview = $('#profileLogoPreview');
+  preview.innerHTML = src ? `<img class="ph-no-capture" src="${escapeHtml(src)}" alt="">` : '🎮';
+  const wrap = $('#logoPreview');
+  if (src) { $('#logoPreviewImg').src = src; wrap.hidden = false; }
+  else { $('#logoPreviewImg').removeAttribute('src'); wrap.hidden = true; }
+}
+$('#logoInput').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    currentLogoData = await compressImage(file);
+    logoRemoved = false;
+    $('#profileForm').elements.logoUrl.value = '';
+    $('#logoPreviewImg').src = currentLogoData;
+    $('#logoPreview').hidden = false;
+    msg('Logo pronta! 📷');
+  } catch (err) { msg(err.message || 'Não consegui ler essa imagem.', 'error'); }
+  e.target.value = '';
+});
+$('#removeLogo').addEventListener('click', () => {
+  currentLogoData = null; logoRemoved = true;
+  $('#profileForm').elements.logoUrl.value = '';
+  $('#logoPreview').hidden = true;
+});
+$('#profileForm').elements.logoUrl.addEventListener('change', (e) => {
+  const url = e.target.value.trim();
+  if (/^https?:\/\/[^\s"'<>]+$/.test(url)) {
+    currentLogoData = null; logoRemoved = false;
+    $('#logoPreviewImg').src = url;
+    $('#logoPreview').hidden = false;
+  }
+});
+$('#profileForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const d = formData(e.target);
+  try {
+    const result = await api('/api/store/profile', { method: 'PATCH', body: JSON.stringify({
+      name: d.name, description: d.description || '',
+      logoData: logoRemoved ? null : currentLogoData,
+      logoUrl: String(d.logoUrl || '').trim() || null,
+    }) });
+    if (storeSettings) storeSettings = { ...storeSettings, ...result.store };
+    renderProfile(result.store);
+    renderStoreLink();
+    msg(result.message);
+    refresh();
+  } catch (err) { msg(err.message, 'error'); }
+});
+
+const verificationLabel = {
+  none: 'Sua loja ainda não é verificada.',
+  pending: '⏳ Solicitação em análise. Avisamos quando houver decisão.',
+  verified: '✓ Sua loja é verificada! O selo já aparece na loja pública.',
+  rejected: 'A última solicitação foi recusada. Você pode solicitar de novo.',
+};
+async function loadVerification() {
+  const el = $('#verificationBox');
+  if (!el) return;
+  try {
+    const d = await api('/api/store/verification');
+    const canRequest = d.verificationStatus === 'none' || d.verificationStatus === 'rejected';
+    el.innerHTML = `
+      <p><strong>${escapeHtml(verificationLabel[d.verificationStatus] || d.verificationStatus)}</strong></p>
+      ${d.latestRequest ? `<p class="form-hint">Última solicitação: ${escapeHtml(fmtDateTime(d.latestRequest.requestedAt))} · ${escapeHtml(d.latestRequest.status)}</p>` : ''}
+      ${canRequest ? '<button type="button" class="btn-primary" id="requestVerification">Solicitar verificação</button>' : ''}`;
+    const btn = $('#requestVerification');
+    if (btn) btn.addEventListener('click', async () => {
+      try {
+        const result = await api('/api/store/verification/request', { method: 'POST', body: '{}' });
+        msg(result.message); loadVerification();
+      } catch (err) { msg(err.message, 'error'); }
+    });
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
+$('#changePasswordForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const d = await api('/api/auth/change-password',
+      { method: 'POST', body: JSON.stringify(formData(e.target)) });
+    e.target.reset();
+    msg(d.message);
+  } catch (err) { msg(err.message, 'error'); }
+});
+
+async function loadSupport() {
+  const box = $('#supportBox'); const faq = $('#supportFaq');
+  if (!box) return;
+  try {
+    const { support } = await api('/api/support');
+    box.innerHTML = support.configured ? `
+      <p><strong>Fale com a gente:</strong></p>
+      <div class="row">
+        ${support.whatsappUrl ? `<a class="btn-primary btn-link" href="${escapeHtml(support.whatsappUrl)}" target="_blank" rel="noopener">💬 WhatsApp do suporte</a>` : ''}
+        ${support.email ? `<a class="btn-ghost btn-link ph-mask" href="mailto:${escapeHtml(support.email)}">✉️ ${escapeHtml(support.email)}</a>` : ''}
+      </div>
+      <p class="form-hint">Informe o código da sua loja (${escapeHtml(currentStoreCode || 'LL-······')}) para agilizar o atendimento.</p>`
+      : `<p><strong>O contato direto do suporte ainda não foi configurado.</strong></p>
+         <p class="form-hint">Enquanto isso, confira as perguntas frequentes abaixo e informe o código da sua loja (${escapeHtml(currentStoreCode || 'LL-······')}) em qualquer contato.</p>`;
+    faq.innerHTML = (support.faq || []).map((item) => `
+      <details class="faq-item"><summary>${escapeHtml(item.q)}</summary><p>${escapeHtml(item.a)}</p></details>`).join('');
+  } catch (err) { box.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
+/* ----- Carteira e minhas vendas ----- */
+async function loadWallet() {
+  try {
+    const [{ wallet }, { sales }] = await Promise.all([api('/api/wallet'), api('/api/sales')]);
+    $('#walletTotal').textContent = brl(wallet.totalSoldCents);
+    $('#statWallet').textContent = brl(wallet.totalSoldCents);
+    $('#walletToday').textContent = brl(wallet.todayCents);
+    $('#wallet7').textContent = brl(wallet.last7DaysCents);
+    $('#wallet30').textContent = brl(wallet.last30DaysCents);
+    $('#walletPending').textContent = wallet.pendingCount;
+    $('#walletPendingNote').textContent = wallet.pendingCount
+      ? `Pedidos aguardando confirmação (${brl(wallet.pendingCents)})`
+      : 'Pedidos aguardando confirmação';
+    $('#walletTicket').textContent = brl(wallet.averageTicketCents);
+    $('#walletTicketNote').textContent = `Ticket médio · ${wallet.salesCount} venda(s) concluída(s)`;
+    $('#salesList').innerHTML = sales.length ? sales.map((sale) => `
+      <article class="request-card">
+        <strong>${escapeHtml(sale.productName)} — ${brl(sale.totalCents)}</strong>
+        <span class="ph-mask">Comprador: ${escapeHtml(sale.customerName || '—')}${sale.customerEmail ? ` (${escapeHtml(sale.customerEmail)})` : ''}</span>
+        <small>${escapeHtml(fmtDateTime(sale.soldAt))} · ✅ Entregue</small>
+      </article>`).join('')
+      : `<div class="empty-state"><span class="empty-icon" aria-hidden="true">👛</span>
+           <strong>Nenhuma venda concluída ainda</strong>
+           Quando você confirmar um Pix em Pedidos, a venda aparece aqui e entra na carteira.</div>`;
+  } catch (err) { msg(err.message, 'error'); }
+}
+
+/* ----- Admin: verificações ----- */
+async function loadAdminVerifications() {
+  const el = $('#adminVerifications');
+  if (!el) return;
+  try {
+    const { verifications } = await api('/api/admin/verifications');
+    el.innerHTML = verifications.length ? verifications.map((v) => `
+      <article class="request-card">
+        <strong>${escapeHtml(v.storeName)} ${v.verificationStatus === 'verified' ? '✓' : ''} — ${escapeHtml(v.status === 'pending' ? '⏳ Aguardando análise' : v.status === 'approved' ? '✅ Aprovada' : '❌ Recusada')}</strong>
+        <span class="ph-mask">Dono: ${escapeHtml(v.ownerEmail)} · código ${escapeHtml(v.storeCode || '—')} · /loja/${escapeHtml(v.storeSlug)}</span>
+        <small>${escapeHtml(v.productCount)} produto(s) · solicitada em ${escapeHtml(fmtDateTime(v.requestedAt))}${v.decidedAt ? ` · decidida em ${escapeHtml(fmtDateTime(v.decidedAt))}` : ''}</small>
+        ${v.status === 'pending' ? `
+        <div class="row">
+          <button type="button" class="btn-primary" data-verification-decide="approve" data-id="${escapeHtml(v.id)}">Aprovar e dar selo ✓</button>
+          <button type="button" class="btn-ghost danger" data-verification-decide="reject" data-id="${escapeHtml(v.id)}">Recusar</button>
+        </div>` : ''}
+      </article>`).join('')
+      : '<p class="section-sub">Nenhuma solicitação de verificação. 🎉</p>';
+    el.querySelectorAll('[data-verification-decide]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        try {
+          const d = await api(`/api/admin/verifications/${btn.dataset.id}/${btn.dataset.verificationDecide}`,
+            { method: 'POST', body: '{}' });
+          msg(d.message); loadAdminVerifications(); loadAdminStores();
+        } catch (err) { msg(err.message, 'error'); }
+      }));
+  } catch (err) { el.innerHTML = `<p class="section-sub">${escapeHtml(err.message)}</p>`; }
+}
+
 let landingViewedSent = false;
 let signupStartedSent = false;
 let pendingLoginEvent = false;
@@ -625,6 +828,13 @@ async function refresh() {
     $('#hello').textContent = `Olá, ${me.user.name} 👋`;
     renderPlanStatus(me.subscription);
     renderStoreCode(me.store.code);
+    $('#verifiedBadge').hidden = !me.store.verified;
+    $('#securityEmail').textContent = me.user.email;
+    $('#securityPlan').textContent = planStatusText(me.subscription);
+    $('#featuredHint').textContent = me.featuredLimit === null
+      ? '(destaques ilimitados no seu plano)'
+      : `(até ${me.featuredLimit} no plano ${me.subscription.planName})`;
+    loadWallet();
     $('#mode').textContent = me.paymentMode === 'mock' ? '⚠️ Modo teste'
       : me.paymentMode === 'pix-manual' ? '💚 Pix manual' : `Pagamento: Asaas ${me.paymentMode}`;
     $('#adminNav').hidden = !me.isAdmin;
@@ -685,10 +895,26 @@ $('#productForm').addEventListener('submit', async (e) => { e.preventDefault();
     priceText.includes(',') ? priceText.replace(/\./g, '').replace(',', '.') : priceText) * 100);
   if (!Number.isFinite(priceCents) || priceCents < 0) { msg('Preço inválido. Ex.: 19,90', 'error'); return; }
   const category = d.category === '__outra' ? String(d.customCategory || '').trim() : (d.category || '');
+  const promoText = String(d.promoPrice || '').trim();
+  let promoPriceCents = null; let promoEndsAt = null;
+  if (promoText) {
+    promoPriceCents = Math.round(parseFloat(
+      promoText.includes(',') ? promoText.replace(/\./g, '').replace(',', '.') : promoText) * 100);
+    if (!Number.isFinite(promoPriceCents) || promoPriceCents < 0) {
+      msg('Preço promocional inválido. Ex.: 14,90', 'error'); return;
+    }
+    if (promoPriceCents >= priceCents) {
+      msg('O preço promocional precisa ser menor que o preço normal.', 'error'); return;
+    }
+    if (!d.promoEndsAt) { msg('Informe até quando a oferta vale.', 'error'); return; }
+    promoEndsAt = new Date(d.promoEndsAt).toISOString();
+  }
   const payload = {
     name: d.name, priceCents, description: d.description || '', category,
     imageData: imageRemoved ? null : currentImageData,
     imageUrl: String(d.imageUrl || '').trim() || null,
+    featured: Boolean(form.elements.featured.checked),
+    promoPriceCents, promoEndsAt,
   };
   try {
     if (editingProductId) {
@@ -734,10 +960,12 @@ $$('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
 $('#cancelPlan').addEventListener('click', async () => {
   try { const d = await api('/api/subscription/cancel', { method: 'POST', body: '{}' }); msg(d.message); refresh(); }
   catch (err) { msg(err.message, 'error'); } });
-$('#logout').addEventListener('click', async () => {
+async function doLogout() {
   try {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
     analytics.reset();
     msg('Você saiu. Até logo! 👋'); showSection('overview'); refresh();
-  } catch (err) { msg(err.message, 'error'); } });
+  } catch (err) { msg(err.message, 'error'); } }
+$('#logout').addEventListener('click', doLogout);
+$('#logoutAccount').addEventListener('click', doLogout);
 refresh();

@@ -137,13 +137,31 @@ async function setPeriodEndByStoreCode(code, iso) {
   } finally { sqlite.close(); }
 }
 
+// Força o vencimento de uma oferta direto no banco (simula o tempo passar).
+async function setPromoEndByProductId(productId, iso) {
+  if (process.env.TEST_DATABASE_URL) {
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query('UPDATE products SET promo_ends_at=$1 WHERE id=$2', [iso, productId]);
+    } finally { await client.end(); }
+    return;
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(dbPath);
+  try {
+    sqlite.prepare('UPDATE products SET promo_ends_at=? WHERE id=?').run(iso, productId);
+  } finally { sqlite.close(); }
+}
+
 const run = Date.now().toString(36);
 const ANA = `ana-${run}@teste.com`; const BETO = `beto-${run}@teste.com`; const CLIENTE = `cliente-${run}@teste.com`;
 
 async function main() {
   const testDatabaseUrl = process.env.TEST_DATABASE_URL || '';
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste', APP_URL: `${APP_URL_TESTE}/`, POSTHOG_KEY: '', POSTHOG_HOST: '' },
+    env: { ...process.env, PORT: String(port), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl, NODE_ENV: 'test', ASAAS_API_KEY: '', ASAAS_WEBHOOK_TOKEN: 'token-de-teste', APP_URL: `${APP_URL_TESTE}/`, POSTHOG_KEY: '', POSTHOG_HOST: '', SUPPORT_WHATSAPP: '', SUPPORT_EMAIL: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -693,7 +711,8 @@ async function main() {
       env: { ...process.env, PORT: String(pixPort), DB_PATH: dbPath, DATABASE_URL: testDatabaseUrl,
         NODE_ENV: 'test', ASAAS_API_KEY: '', PIX_KEY: 'chave-pix-ficticia@teste.com',
         PIX_RECEIVER_NAME: 'Pedro Teste', PIX_RECEIVER_CITY: 'Sao Paulo', ADMIN_EMAILS: ADMIN, APP_URL: APP_URL_TESTE,
-        POSTHOG_KEY: 'phc_chave_ficticia_de_teste', POSTHOG_HOST: 'https://eu.i.posthog.com/' },
+        POSTHOG_KEY: 'phc_chave_ficticia_de_teste', POSTHOG_HOST: 'https://eu.i.posthog.com/',
+        SUPPORT_WHATSAPP: '5534999999999', SUPPORT_EMAIL: 'suporte@teste.com' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     try {
@@ -1011,6 +1030,198 @@ async function main() {
       r = await davi('/api/products', post({ name: 'Produto Davi 7', priceCents: 1000 }));
       assert.strictEqual(r.status, 201, 'reativado volta a cadastrar');
       ok('reativar vencido conta os dias a partir de hoje');
+
+      // ---------- Pacote marketplace: perfil, carteira, verificação,
+      // segurança, suporte, favoritos/destaques/oferta/ordenação ----------
+      const elisa = client(pixBase);
+      const ELISA = `elisa-${run}@teste.com`;
+      r = await elisa('/api/auth/register', post({ name: 'Elisa', storeName: `Elisa Games ${run}`,
+        email: ELISA, password: 'senha-elisa-123' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const elisaSlug = r.data.store.slug;
+      r = await elisa('/api/store/profile', { method: 'PATCH', body: JSON.stringify({
+        description: 'Gift cards com entrega rápida.', logoUrl: 'https://exemplo.com/logo.png' }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      assert.strictEqual(r.data.store.description, 'Gift cards com entrega rápida.');
+      r = await elisa('/api/store/profile', { method: 'PATCH', body: JSON.stringify({
+        logoData: 'data:image/png;base64,AAAA' }) });
+      assert.strictEqual(r.status, 400, 'logo com magic bytes errados é recusada');
+      r = await client(pixBase)(`/api/public/stores/${elisaSlug}`);
+      assert.strictEqual(r.data.store.description, 'Gift cards com entrega rápida.');
+      assert.strictEqual(r.data.store.logoUrl, 'https://exemplo.com/logo.png');
+      assert.strictEqual(r.data.store.verified, false);
+      ok('perfil da loja (descrição + logo validada) aparece na loja pública');
+
+      r = await elisa('/api/store/settings', { method: 'PATCH', body: JSON.stringify({
+        pixKey: ELISA, pixReceiverName: 'Elisa Teste', pixReceiverCity: 'Sao Paulo' }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+
+      // Destaque + oferta válida no Grátis (limite: 1 destaque).
+      const promoEnds = new Date(Date.now() + 86400000).toISOString();
+      r = await elisa('/api/products', post({ name: 'Gift Card Promo', priceCents: 2000,
+        featured: true, promoPriceCents: 1500, promoEndsAt: promoEnds,
+        codes: 'PROMO-1\nPROMO-2' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      const promoProduct = r.data.product;
+      assert.strictEqual(promoProduct.featured, true);
+      assert.strictEqual(promoProduct.is_promo, true);
+      assert.strictEqual(promoProduct.effective_price_cents, 1500);
+      r = await elisa('/api/products', post({ name: 'Segundo Destaque', priceCents: 1000, featured: true }));
+      assert.strictEqual(r.status, 403, 'Grátis só permite 1 destaque');
+      assert.match(r.data.error, /Limite de destaques do plano Grátis: 1/);
+      r = await elisa('/api/products', post({ name: 'Produto Comum', priceCents: 1000, codes: 'COMUM-1' }));
+      assert.strictEqual(r.status, 201);
+      const commonProduct = r.data.product;
+      r = await elisa(`/api/products/${commonProduct.id}`,
+        { method: 'PATCH', body: JSON.stringify({ featured: true }) });
+      assert.strictEqual(r.status, 403, 'PATCH também respeita o limite de destaques');
+      r = await elisa('/api/products', post({ name: 'Promo Falsa', priceCents: 1000,
+        promoPriceCents: 1000, promoEndsAt: promoEnds }));
+      assert.strictEqual(r.status, 400, 'promo precisa ser menor que o preço normal');
+      r = await elisa('/api/products', post({ name: 'Promo Vencida', priceCents: 1000,
+        promoPriceCents: 500, promoEndsAt: new Date(Date.now() - 60000).toISOString() }));
+      assert.strictEqual(r.status, 400, 'validade da oferta precisa ser futura');
+      ok('destaque respeita limite do plano e oferta valida preço/validade');
+
+      // Ordenações da vitrine.
+      const publico = client(pixBase);
+      r = await publico(`/api/public/stores/${elisaSlug}`);
+      assert.strictEqual(r.data.products[0].id, promoProduct.id, 'padrão: destaques primeiro');
+      assert.strictEqual(r.data.products[0].priceCents, 1500);
+      assert.strictEqual(r.data.products[0].originalPriceCents, 2000);
+      assert.strictEqual(r.data.products[0].isPromo, true);
+      r = await publico(`/api/public/stores/${elisaSlug}?sort=recent`);
+      assert.strictEqual(r.data.products[0].id, commonProduct.id, 'mais recentes primeiro');
+      r = await publico(`/api/public/stores/${elisaSlug}?sort=price_asc`);
+      assert.strictEqual(r.data.products[0].id, commonProduct.id, 'menor preço primeiro');
+      r = await publico(`/api/public/stores/${elisaSlug}?sort=price_desc`);
+      assert.strictEqual(r.data.products[0].id, promoProduct.id, 'maior preço primeiro');
+      ok('vitrine ordena por destaques, recentes e preço');
+
+      // Visualizações com anti-inflação (mesmo IP: 1 por produto por hora).
+      r = await publico(`/api/public/stores/${elisaSlug}/products/${commonProduct.id}/view`, post({}));
+      assert.strictEqual(r.data.counted, true);
+      assert.strictEqual(r.data.viewsCount, 1);
+      r = await publico(`/api/public/stores/${elisaSlug}/products/${commonProduct.id}/view`, post({}));
+      assert.strictEqual(r.data.counted, false, 'segunda view do mesmo IP não infla');
+      assert.strictEqual(r.data.viewsCount, 1);
+      r = await publico(`/api/public/stores/${elisaSlug}?sort=views`);
+      assert.strictEqual(r.data.products[0].id, commonProduct.id, 'mais buscados primeiro');
+      assert.strictEqual(r.data.products[0].viewsCount, 1);
+      ok('contador de visualizações deduplica por IP e ordena mais buscados');
+
+      // Compra na oferta cobra o preço promocional; carteira só conta entregue.
+      const compradorElisa = client(pixBase);
+      r = await compradorElisa(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: promoProduct.id, name: 'Comprador Promo',
+        email: `comprador-promo-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      assert.strictEqual(r.data.order.totalCents, 1500, 'cobra o preço da oferta');
+      const promoOrderId = r.data.order.id;
+      r = await elisa('/api/wallet');
+      assert.strictEqual(r.data.wallet.totalSoldCents, 0, 'pendente não entra na carteira');
+      assert.strictEqual(r.data.wallet.pendingCount, 1);
+      assert.strictEqual(r.data.wallet.pendingCents, 1500);
+      r = await elisa(`/api/orders/${promoOrderId}/confirm`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await compradorElisa(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: commonProduct.id, name: 'Comprador Comum',
+        email: `comprador-comum-${run}@teste.com` }));
+      assert.strictEqual(r.data.order.totalCents, 1000);
+      r = await elisa(`/api/orders/${r.data.order.id}/confirm`, post({}));
+      assert.strictEqual(r.status, 200);
+      r = await elisa('/api/wallet');
+      assert.strictEqual(r.data.wallet.totalSoldCents, 2500);
+      assert.strictEqual(r.data.wallet.todayCents, 2500);
+      assert.strictEqual(r.data.wallet.last7DaysCents, 2500);
+      assert.strictEqual(r.data.wallet.last30DaysCents, 2500);
+      assert.strictEqual(r.data.wallet.salesCount, 2);
+      assert.strictEqual(r.data.wallet.averageTicketCents, 1250);
+      assert.strictEqual(r.data.wallet.pendingCount, 0);
+      assert.match(r.data.wallet.note, /não segura saldo/);
+      r = await elisa('/api/sales');
+      assert.strictEqual(r.data.sales.length, 2);
+      assert.strictEqual(r.data.sales[0].totalCents, 1000, 'vendas mais recentes primeiro');
+      assert.ok(r.data.sales.every((sale) => sale.productName && sale.soldAt));
+      ok('carteira soma só entregues (hoje/7/30 dias, ticket) e vendas lista concluídas');
+
+      // Oferta vencida volta ao preço normal na vitrine e na cobrança.
+      await setPromoEndByProductId(promoProduct.id, new Date(Date.now() - 60000).toISOString());
+      r = await publico(`/api/public/stores/${elisaSlug}`);
+      const expiredPromo = r.data.products.find((pr) => pr.id === promoProduct.id);
+      assert.strictEqual(expiredPromo.isPromo, false);
+      assert.strictEqual(expiredPromo.priceCents, 2000, 'preço normal após vencer');
+      r = await compradorElisa(`/api/public/stores/${elisaSlug}/orders`, post({
+        productId: promoProduct.id, name: 'Comprador Tardio',
+        email: `comprador-tardio-${run}@teste.com` }));
+      assert.strictEqual(r.status, 201);
+      assert.strictEqual(r.data.order.totalCents, 2000, 'cobrança volta ao normal');
+      r = await elisa(`/api/orders/${r.data.order.id}/cancel`, post({}));
+      assert.strictEqual(r.status, 200);
+      ok('oferta vencida volta ao preço normal na vitrine e no pedido');
+
+      // Verificação: solicitação, duplicidade, admin aprova, selo público.
+      r = await elisa('/api/store/verification/request', post({}));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      r = await elisa('/api/store/verification/request', post({}));
+      assert.strictEqual(r.status, 409, 'solicitação duplicada é recusada');
+      r = await elisa('/api/admin/verifications');
+      assert.strictEqual(r.status, 403, 'não-admin não vê verificações');
+      r = await admin('/api/admin/verifications');
+      assert.strictEqual(r.status, 200);
+      const verification = r.data.verifications.find((v) => v.storeSlug === elisaSlug);
+      assert.ok(verification && verification.status === 'pending');
+      r = await admin(`/api/admin/verifications/${verification.id}/approve`, post({}));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await publico(`/api/public/stores/${elisaSlug}`);
+      assert.strictEqual(r.data.store.verified, true, 'selo aparece na loja pública');
+      r = await elisa('/api/me');
+      assert.strictEqual(r.data.store.verified, true);
+      r = await elisa('/api/store/verification/request', post({}));
+      assert.strictEqual(r.status, 409, 'loja verificada não solicita de novo');
+      ok('verificação solicitada, aprovada pelo admin e selo na loja pública');
+
+      // Segurança: trocar senha invalida as outras sessões, mantém a atual.
+      const elisaOutroAparelho = client(pixBase);
+      r = await elisaOutroAparelho('/api/auth/login',
+        post({ email: ELISA, password: 'senha-elisa-123' }));
+      assert.strictEqual(r.status, 200);
+      r = await elisa('/api/auth/change-password',
+        post({ currentPassword: 'errada-123', newPassword: 'nova-senha-456' }));
+      assert.strictEqual(r.status, 401, 'senha atual errada é recusada');
+      r = await elisa('/api/auth/change-password',
+        post({ currentPassword: 'senha-elisa-123', newPassword: 'nova-senha-456' }));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+      r = await elisaOutroAparelho('/api/me');
+      assert.strictEqual(r.status, 401, 'outra sessão foi desconectada');
+      r = await elisa('/api/me');
+      assert.strictEqual(r.status, 200, 'sessão atual continua válida');
+      r = await client(pixBase)('/api/auth/login',
+        post({ email: ELISA, password: 'senha-elisa-123' }));
+      assert.strictEqual(r.status, 401, 'senha antiga não entra mais');
+      r = await client(pixBase)('/api/auth/login',
+        post({ email: ELISA, password: 'nova-senha-456' }));
+      assert.strictEqual(r.status, 200, 'nova senha entra');
+      ok('troca de senha logado invalida outras sessões');
+
+      // Suporte configurado por env + FAQ; sem env, fallback honesto.
+      r = await elisa('/api/support');
+      assert.strictEqual(r.data.support.configured, true);
+      assert.strictEqual(r.data.support.whatsapp, '5534999999999');
+      assert.strictEqual(r.data.support.email, 'suporte@teste.com');
+      assert.ok(r.data.support.whatsappUrl.startsWith('https://wa.me/5534999999999'));
+      assert.ok(r.data.support.faq.length >= 3);
+      const semSuporte = client();
+      r = await semSuporte('/api/auth/register', post({ name: 'Fabio',
+        storeName: `Fabio Games ${run}`, email: `fabio-${run}@teste.com`,
+        password: 'senha-fabio-123' }));
+      assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+      r = await semSuporte('/api/support');
+      assert.strictEqual(r.data.support.configured, false);
+      assert.strictEqual(r.data.support.whatsapp, null);
+      assert.ok(r.data.support.faq.length >= 3, 'FAQ aparece mesmo sem contato');
+      ok('suporte configurável por env com FAQ e fallback honesto');
+
     } finally {
       pixServer.kill('SIGTERM');
     }

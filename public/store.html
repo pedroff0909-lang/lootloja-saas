@@ -19,7 +19,12 @@
 <main class="store-main">
   <section class="store-hero" aria-label="Loja">
     <p class="hero-kicker">Loja oficial no LootLoja</p>
-    <h1 id="storeName">Carregando loja…</h1>
+    <div class="store-profile-head">
+      <span id="storeLogo" class="store-logo ph-no-capture" hidden></span>
+      <h1 id="storeName">Carregando loja…</h1>
+      <span id="storeVerified" class="verified-badge" hidden>✓ Loja verificada</span>
+    </div>
+    <p id="storeDescription" class="store-description" hidden></p>
     <p class="hero-sub">Escolha o produto, pague via Pix direto para a loja e receba o código na página do pedido assim que o pagamento for confirmado.</p>
     <p id="pixWarning" class="pix-warning" hidden>⚠️ Esta loja ainda não configurou o Pix para receber. Você pode ver os produtos, mas a compra está indisponível por enquanto.</p>
   </section>
@@ -31,6 +36,22 @@
     <label>Categoria
       <select id="categoryFilter"><option value="">Todas</option></select>
     </label>
+    <label>Ordenar por
+      <select id="sortFilter">
+        <option value="featured">⭐ Destaques</option>
+        <option value="recent">🆕 Mais recentes</option>
+        <option value="views">🔥 Mais buscados</option>
+        <option value="price_asc">💲 Menor preço</option>
+        <option value="price_desc">💲 Maior preço</option>
+      </select>
+    </label>
+    <button type="button" class="btn-ghost favorites-toggle" id="favoritesToggle" aria-pressed="false">♡ Favoritos (<span id="favoritesCount">0</span>)</button>
+  </section>
+
+  <section id="highlightsSection" aria-label="Destaques da loja" hidden>
+    <h2 class="store-section-title">⭐ Destaques</h2>
+    <ul id="highlightProducts" class="store-grid"></ul>
+    <h2 class="store-section-title">🛍️ Todos os produtos</h2>
   </section>
 
   <ul id="storeProducts" class="store-grid" aria-live="polite"></ul>

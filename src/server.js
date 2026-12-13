@@ -105,7 +105,9 @@ async function currentUser(req) {
   if (!token) return null;
   const row = await db.get(`
     SELECT u.id, u.name, u.email, s.id AS store_id, s.name AS store_name, s.slug AS store_slug,
-      s.code AS store_code, m.role
+      s.code AS store_code, s.description AS store_description,
+      s.logo_data AS store_logo_data, s.logo_url AS store_logo_url,
+      s.verification_status AS store_verification_status, m.role
     FROM sessions se JOIN users u ON u.id = se.user_id
     JOIN memberships m ON m.user_id = u.id
     JOIN stores s ON s.id = m.store_id
@@ -245,26 +247,86 @@ function publicRequest(r) {
 function storePixConfigured(store) {
   return Boolean(store && store.pix_key && store.pix_receiver_name && store.pix_receiver_city);
 }
+const isTruthyDb = (v) => v === true || v === 1 || v === '1' || v === 'true';
+// Destaques por plano EFETIVO (vencido vale o limite do Grátis).
+const FEATURED_LIMITS = { gratis: 1, pro: 5, loja: null };
+function featuredLimit(planCode) {
+  return Object.prototype.hasOwnProperty.call(FEATURED_LIMITS, planCode)
+    ? FEATURED_LIMITS[planCode] : 1;
+}
+// Oferta do dia: só vale com preço menor que o normal e validade no futuro.
+// Quem decide o preço cobrado é sempre o servidor, neste cálculo.
+function promoState(pr, now = new Date()) {
+  const promo = pr.promo_price_cents === null || pr.promo_price_cents === undefined
+    ? null : Number(pr.promo_price_cents);
+  const ends = pr.promo_ends_at ? new Date(pr.promo_ends_at) : null;
+  const active = promo !== null && Number.isFinite(promo) && promo >= 0
+    && promo < Number(pr.price_cents)
+    && ends && !Number.isNaN(ends.getTime()) && ends.getTime() > now.getTime();
+  return { active, promoPriceCents: promo,
+    promoEndsAt: ends && !Number.isNaN(ends.getTime()) ? ends.toISOString() : null,
+    effectivePriceCents: active ? promo : Number(pr.price_cents) };
+}
 function publicStore(store) {
   // Nada privado: sem e-mail do dono, sem chave Pix (ela só aparece no
   // pedido criado, para quem vai pagar).
-  return { name: store.name, slug: store.slug, pixConfigured: storePixConfigured(store) };
+  return { name: store.name, slug: store.slug, description: store.description || '',
+    logoData: store.logo_data || null, logoUrl: store.logo_url || null,
+    verified: store.verification_status === 'verified',
+    pixConfigured: storePixConfigured(store) };
 }
 function publicProduct(pr) {
+  const promo = promoState(pr);
   return {
     id: pr.id, name: pr.name, description: pr.description, category: pr.category,
-    imageData: pr.image_data, imageUrl: pr.image_url, priceCents: pr.price_cents,
+    imageData: pr.image_data, imageUrl: pr.image_url,
+    priceCents: promo.effectivePriceCents, originalPriceCents: Number(pr.price_cents),
+    promoPriceCents: promo.active ? promo.promoPriceCents : null,
+    promoEndsAt: promo.active ? promo.promoEndsAt : null, isPromo: promo.active,
+    featured: isTruthyDb(pr.featured), viewsCount: Number(pr.views_count) || 0,
+    createdAt: pr.created_at,
     stockAvailable: Number(pr.stock_available) || 0,
   };
 }
 function sellerProduct(pr) {
   // Resposta enxuta para o painel: só o que a tela usa, sem store_id interno.
+  const promo = promoState(pr);
   return {
     id: pr.id, name: pr.name, description: pr.description, category: pr.category,
     image_data: pr.image_data, image_url: pr.image_url, price_cents: pr.price_cents,
+    effective_price_cents: promo.effectivePriceCents, is_promo: promo.active,
+    promo_price_cents: pr.promo_price_cents ?? null,
+    promo_ends_at: promo.promoEndsAt,
+    featured: isTruthyDb(pr.featured), views_count: Number(pr.views_count) || 0,
     active: pr.active, created_at: pr.created_at,
     stock_available: Number(pr.stock_available) || 0,
   };
+}
+// Suporte configurável por env; sem configuração, fallback honesto (null).
+function supportConfig() {
+  const whatsappDigits = String(process.env.SUPPORT_WHATSAPP || '').replace(/\D/g, '');
+  const email = String(process.env.SUPPORT_EMAIL || '').trim().toLowerCase();
+  return {
+    whatsapp: whatsappDigits.length >= 10 && whatsappDigits.length <= 15 ? whatsappDigits : null,
+    email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : null,
+  };
+}
+// Datas do SQLite podem vir 'YYYY-MM-DD HH:MM:SS' (UTC); do Postgres, Date.
+function parseDbDate(value) {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const text = String(value);
+  const date = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(text)
+    ? `${text.replace(' ', 'T')}Z` : text);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+// Início do dia de hoje em America/Sao_Paulo, como instante UTC.
+function startOfTodaySaoPaulo(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo',
+    year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+  const get = (t) => Number(parts.find((x) => x.type === t).value);
+  // Brasil sem horário de verão desde 2019: UTC-3 o ano todo.
+  return new Date(Date.UTC(get('year'), get('month') - 1, get('day'), 3, 0, 0));
 }
 function orderPixPayload(store, order) {
   if (!order.pix_payload) return {};
@@ -361,11 +423,53 @@ function validateProductFields(b, { partial = false } = {}) {
     out.imageUrl = v.imageUrl;
   }
   if (partial && has('active')) out.active = b.active === true || b.active === 1 || b.active === 'true';
+  if (!partial || has('featured')) {
+    out.featured = b.featured === true || b.featured === 1 || b.featured === 'true';
+  }
+  // Oferta do dia: promoPriceCents null/'' limpa a oferta; com preço, exige
+  // validade futura (até 30 dias). Promo < preço normal é conferido no
+  // handler, que conhece o preço final (criação ou edição).
+  if (!partial || has('promoPriceCents') || has('promoEndsAt')) {
+    if (b.promoPriceCents === null || b.promoPriceCents === undefined || b.promoPriceCents === '') {
+      out.promoPriceCents = null;
+      out.promoEndsAt = null;
+    } else {
+      out.promoPriceCents = Math.round(Number(b.promoPriceCents));
+      if (!Number.isFinite(out.promoPriceCents) || out.promoPriceCents < 0
+        || out.promoPriceCents > 10_000_000) {
+        return { error: 'Preço promocional inválido.' };
+      }
+      const ends = new Date(String(b.promoEndsAt || ''));
+      if (Number.isNaN(ends.getTime())) {
+        return { error: 'Informe até quando a oferta vale (data e hora).' };
+      }
+      if (ends.getTime() <= Date.now()) {
+        return { error: 'A validade da oferta precisa ser no futuro.' };
+      }
+      if (ends.getTime() > Date.now() + 30 * 86400000) {
+        return { error: 'A oferta do dia pode valer no máximo 30 dias.' };
+      }
+      out.promoEndsAt = ends.toISOString();
+    }
+  }
   return { fields: out };
 }
 async function productWithStock(storeId, productId, runner = db) {
   return runner.get(`SELECT pr.*, (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
     FROM products pr WHERE pr.id=? AND pr.store_id=?`, productId, storeId);
+}
+// Erro (string) se marcar mais um destaque passar do limite do plano efetivo.
+async function featuredLimitError(storeId, sub, excludeProductId = null) {
+  const limit = featuredLimit(sub.effective_plan_code);
+  if (limit === null) return null;
+  const row = await db.get(
+    'SELECT COUNT(*) AS c FROM products WHERE store_id=? AND featured=TRUE AND id<>?',
+    storeId, excludeProductId || 0);
+  if (Number(row.c) >= limit) {
+    return `Limite de destaques do plano ${sub.plan_name}: ${limit} produto(s). `
+      + 'Desmarque outro destaque ou faça upgrade.';
+  }
+  return null;
 }
 
 // ---------- Administração de lojas (dono da plataforma) ----------
@@ -379,7 +483,7 @@ const ACTIVATION_ORIGINS = {
   asaas: 'Pagamento confirmado (Asaas)',
   desativacao: 'Voltou para o Grátis',
 };
-const ADMIN_STORE_SELECT = `SELECT s.id, s.code, s.name, s.slug, s.created_at,
+const ADMIN_STORE_SELECT = `SELECT s.id, s.code, s.name, s.slug, s.created_at, s.verification_status,
     u.name AS owner_name, u.email AS owner_email,
     sub.plan_code, sub.status, sub.current_period_end, sub.grace_until,
     p.name AS plan_name, p.price_cents, p.max_products,
@@ -399,6 +503,8 @@ function formatAdminStore(row, { lastPayment = null, activations = [] } = {}) {
     effectivePlan: state.effectivePlanCode, effectivePlanName: state.effectivePlanName,
     status: state.displayStatus, subscriptionStatus: row.status || 'active',
     currentPeriodEnd: state.periodEnd, daysRemaining: state.daysRemaining,
+    verificationStatus: row.verification_status || 'none',
+    verified: row.verification_status === 'verified',
     productCount: Number(row.product_count) || 0,
     activeProductCount: Number(row.active_product_count) || 0,
     createdAt: row.created_at, lastPayment, activations,
@@ -636,7 +742,37 @@ async function handleApi(req, res, url) {
     const products = await db.all(`SELECT pr.*,
         (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
       FROM products pr WHERE pr.store_id=? AND pr.active=TRUE ORDER BY pr.id DESC`, store.id);
-    return sendJson(res, 200, { ok: true, store: publicStore(store), products: products.map(publicProduct) });
+    const list = products.map(publicProduct);
+    // Ordenações da vitrine (lista branca; padrão: destaques primeiro).
+    const sort = String(url.searchParams.get('sort') || 'featured');
+    const byIdDesc = (a, b) => b.id - a.id;
+    if (sort === 'recent') list.sort(byIdDesc);
+    else if (sort === 'views') list.sort((a, b) => b.viewsCount - a.viewsCount || byIdDesc(a, b));
+    else if (sort === 'price_asc') list.sort((a, b) => a.priceCents - b.priceCents || byIdDesc(a, b));
+    else if (sort === 'price_desc') list.sort((a, b) => b.priceCents - a.priceCents || byIdDesc(a, b));
+    else list.sort((a, b) => Number(b.featured) - Number(a.featured) || byIdDesc(a, b));
+    return sendJson(res, 200, { ok: true, store: publicStore(store), products: list });
+  }
+  // Visualização de produto ("mais buscados"): contador agregado, sem dado
+  // pessoal. Anti-inflação: o mesmo IP só conta 1 vez por produto por hora
+  // (chave do rate limit vai como hash no banco).
+  const publicViewMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)\/products\/(\d+)\/view$/);
+  if (publicViewMatch && method === 'POST') {
+    const store = await db.get('SELECT id, slug FROM stores WHERE slug=?', publicViewMatch[1]);
+    if (!store) return fail(res, 404, 'Loja não encontrada.');
+    const product = await db.get(
+      'SELECT id, views_count FROM products WHERE id=? AND store_id=? AND active=TRUE',
+      Number(publicViewMatch[2]), store.id);
+    if (!product) return fail(res, 404, 'Produto não encontrado nesta loja.');
+    const limited = await dbRateLimited(
+      `product-view:${clientIp(req)}:${product.id}`, 1, 60);
+    if (!limited) {
+      await db.run('UPDATE products SET views_count=views_count+1 WHERE id=? AND store_id=?',
+        product.id, store.id);
+    }
+    const updated = await db.get('SELECT views_count FROM products WHERE id=?', product.id);
+    return sendJson(res, 200, { ok: true, counted: !limited,
+      viewsCount: Number(updated.views_count) || 0 });
   }
   const publicOrderCreateMatch = p.match(/^\/api\/public\/stores\/([a-z0-9-]+)\/orders$/);
   if (publicOrderCreateMatch && method === 'POST') {
@@ -668,13 +804,14 @@ async function handleApi(req, res, url) {
       "SELECT COUNT(*) AS c FROM stock_codes WHERE product_id=? AND store_id=? AND status='available'",
       product.id, store.id)).c);
     if (stock <= 0) return fail(res, 409, 'Produto esgotado no momento.');
-    // Valor SEMPRE do servidor (preço do produto); nada do cliente.
+    // Valor SEMPRE do servidor: preço normal ou promocional válido agora.
     // O código de estoque NÃO é consumido agora: só na confirmação do Pix.
+    const amountCents = promoState(product).effectivePriceCents;
     const accessToken = randomToken(); // 32 bytes; no banco vai só o hash
     const txid = newTxid();
     const brCode = pix.buildBrCode({
       key: store.pix_key, receiverName: store.pix_receiver_name,
-      receiverCity: store.pix_receiver_city, amountCents: product.price_cents, txid,
+      receiverCity: store.pix_receiver_city, amountCents, txid,
     });
     const orderId = await db.transaction(async (tx) => {
       await tx.run(`INSERT INTO customers(store_id,name,email,whatsapp) VALUES (?,?,?,?)
@@ -684,7 +821,7 @@ async function handleApi(req, res, url) {
       const info = await tx.run(`INSERT INTO orders
         (store_id,product_id,customer_id,status,total_cents,access_token_hash,txid,pix_payload,updated_at)
         VALUES (?,?,?,'pending',?,?,?,?,?) RETURNING id`,
-        store.id, product.id, customer.id, product.price_cents,
+        store.id, product.id, customer.id, amountCents,
         tokenHash(accessToken), txid, brCode, nowIso());
       return Number(info.lastInsertRowid);
     });
@@ -693,11 +830,11 @@ async function handleApi(req, res, url) {
     try {
       await queueEmail(db, { storeId: store.id, to: buyerEmail, template: 'order_created_buyer',
         data: { name: buyerName, storeName: store.name, productName: product.name,
-          amount: brl(product.price_cents), trackingUrl } });
+          amount: brl(amountCents), trackingUrl } });
       const owner = await db.get('SELECT u.email FROM stores s JOIN users u ON u.id=s.owner_user_id WHERE s.id=?', store.id);
       if (owner) await queueEmail(db, { storeId: store.id, to: owner.email, template: 'order_created_seller',
         data: { storeName: store.name, productName: product.name, buyerName, buyerEmail,
-          amount: brl(product.price_cents), txid } });
+          amount: brl(amountCents), txid } });
     } catch (err) { log('error', 'order_created_email_failed', { error: String(err.message || err) }); }
     await audit(store.id, null, 'public_order_created', { orderId, productId: product.id, txid });
     return sendJson(res, 201, { ok: true,
@@ -780,8 +917,13 @@ async function handleApi(req, res, url) {
     const sub = await getSubscription(user.store_id);
     return sendJson(res, 200, { ok: true, user: { id: user.id, name: user.name, email: user.email },
       store: { id: user.store_id, name: user.store_name, slug: user.store_slug,
-        code: user.store_code, publicPath: `/loja/${user.store_slug}` },
+        code: user.store_code, publicPath: `/loja/${user.store_slug}`,
+        description: user.store_description || '',
+        logoData: user.store_logo_data || null, logoUrl: user.store_logo_url || null,
+        verificationStatus: user.store_verification_status || 'none',
+        verified: user.store_verification_status === 'verified' },
       subscription: publicSubscription(sub),
+      featuredLimit: featuredLimit(sub.effective_plan_code),
       paymentMode: paymentMode(), isAdmin: pix.isAdmin(user.email) });
   }
   if (p === '/api/store' && method === 'PATCH') {
@@ -798,6 +940,10 @@ async function handleApi(req, res, url) {
       publicPath: `/loja/${store.slug}`, publicUrl: `${APP_URL}/loja/${store.slug}`,
       pixKey: store.pix_key || '', pixReceiverName: store.pix_receiver_name || '',
       pixReceiverCity: store.pix_receiver_city || '', pixConfigured: storePixConfigured(store),
+      description: store.description || '', logoData: store.logo_data || null,
+      logoUrl: store.logo_url || null,
+      verificationStatus: store.verification_status || 'none',
+      verified: store.verification_status === 'verified',
     } });
   }
   if (p === '/api/store/settings' && method === 'PATCH') {
@@ -832,7 +978,176 @@ async function handleApi(req, res, url) {
       store: { id: updated.id, name: updated.name, slug: updated.slug, code: updated.code,
         publicPath: `/loja/${updated.slug}`, publicUrl: `${APP_URL}/loja/${updated.slug}`,
         pixKey: updated.pix_key || '', pixReceiverName: updated.pix_receiver_name || '',
-        pixReceiverCity: updated.pix_receiver_city || '', pixConfigured: storePixConfigured(updated) } });
+        pixReceiverCity: updated.pix_receiver_city || '', pixConfigured: storePixConfigured(updated),
+        description: updated.description || '', logoData: updated.logo_data || null,
+        logoUrl: updated.logo_url || null,
+        verificationStatus: updated.verification_status || 'none',
+        verified: updated.verification_status === 'verified' } });
+  }
+
+  // Meu perfil: nome, logo/foto, descrição pública e selo de verificação.
+  // Aparece na loja pública; logo usa a mesma validação de imagem do produto.
+  if (p === '/api/store/profile' && method === 'PATCH') {
+    const b = await readBody(req);
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+    const store = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    const name = has('name') ? String(b.name || '').trim().slice(0, 120) : store.name;
+    if (name.length < 2) return fail(res, 400, 'Nome da loja muito curto.');
+    const description = has('description')
+      ? String(b.description || '').trim().slice(0, 500) : (store.description || '');
+    let logoData = store.logo_data; let logoUrl = store.logo_url;
+    if (has('logoData')) {
+      const v = validateImageData(b.logoData);
+      if (v.error) return fail(res, 400, v.error.replace('Imagem', 'Logo'));
+      logoData = v.imageData;
+    }
+    if (has('logoUrl')) {
+      const v = validateImageUrl(b.logoUrl);
+      if (v.error) return fail(res, 400, v.error);
+      logoUrl = v.imageUrl;
+    }
+    await db.run('UPDATE stores SET name=?, description=?, logo_data=?, logo_url=? WHERE id=?',
+      name, description, logoData, logoUrl, user.store_id);
+    const updated = await db.get('SELECT * FROM stores WHERE id=?', user.store_id);
+    await audit(user.store_id, user.id, 'store_profile_updated', { hasLogo: Boolean(logoData || logoUrl) });
+    return sendJson(res, 200, { ok: true, message: 'Perfil da loja salvo! Ele já aparece na sua loja pública. ✨',
+      store: { id: updated.id, name: updated.name, slug: updated.slug, code: updated.code,
+        publicPath: `/loja/${updated.slug}`, publicUrl: `${APP_URL}/loja/${updated.slug}`,
+        description: updated.description || '', logoData: updated.logo_data || null,
+        logoUrl: updated.logo_url || null,
+        verificationStatus: updated.verification_status || 'none',
+        verified: updated.verification_status === 'verified' } });
+  }
+
+  // Verificar conta: só solicitação + decisão do admin (sem documento).
+  if (p === '/api/store/verification' && method === 'GET') {
+    const store = await db.get(
+      'SELECT verification_status FROM stores WHERE id=?', user.store_id);
+    const latest = await db.get(
+      'SELECT id, status, requested_at, decided_at FROM store_verifications WHERE store_id=? ORDER BY id DESC LIMIT 1',
+      user.store_id);
+    return sendJson(res, 200, { ok: true,
+      verificationStatus: store.verification_status || 'none',
+      verified: store.verification_status === 'verified',
+      latestRequest: latest ? { id: latest.id, status: latest.status,
+        requestedAt: latest.requested_at, decidedAt: latest.decided_at } : null });
+  }
+  if (p === '/api/store/verification/request' && method === 'POST') {
+    if (await dbRateLimited(`verification-request:${user.store_id}`, 5, 60)) {
+      return fail(res, 429, 'Muitas solicitações. Aguarde um pouco.');
+    }
+    const store = await db.get(
+      'SELECT verification_status FROM stores WHERE id=?', user.store_id);
+    if (store.verification_status === 'verified') {
+      return fail(res, 409, 'Sua loja já é verificada ✓');
+    }
+    if (store.verification_status === 'pending') {
+      return fail(res, 409, 'Você já tem uma solicitação de verificação aguardando análise.');
+    }
+    const requestId = await db.transaction(async (tx) => {
+      const info = await tx.run(
+        "INSERT INTO store_verifications(store_id,status,requested_at) VALUES (?,'pending',?) RETURNING id",
+        user.store_id, nowIso());
+      await tx.run("UPDATE stores SET verification_status='pending' WHERE id=?", user.store_id);
+      return Number(info.lastInsertRowid);
+    });
+    await audit(user.store_id, user.id, 'store_verification_requested', { requestId });
+    return sendJson(res, 201, { ok: true, verificationStatus: 'pending',
+      message: 'Solicitação enviada! A equipe analisa e, se aprovar, sua loja ganha o selo ✓ de verificada.' });
+  }
+
+  // Minha carteira: só pedidos entregues contam como venda. O dinheiro cai
+  // direto no Pix do vendedor — o LootLoja não segura saldo nenhum.
+  if (p === '/api/wallet' && method === 'GET') {
+    const delivered = await db.all(`SELECT total_cents, delivered_at, paid_at, created_at
+      FROM orders WHERE store_id=? AND status='delivered'`, user.store_id);
+    const now = new Date();
+    const startToday = startOfTodaySaoPaulo(now).getTime();
+    const sumSince = (sinceMs) => delivered.reduce((acc, o) => {
+      const when = parseDbDate(o.delivered_at || o.paid_at || o.created_at);
+      return when && when.getTime() >= sinceMs ? acc + Number(o.total_cents) : acc;
+    }, 0);
+    const totalCents = delivered.reduce((acc, o) => acc + Number(o.total_cents), 0);
+    const pending = await db.get(`SELECT COUNT(*) AS c, COALESCE(SUM(total_cents),0) AS total
+      FROM orders WHERE store_id=? AND status IN ('pending','paid')`, user.store_id);
+    return sendJson(res, 200, { ok: true, wallet: {
+      totalSoldCents: totalCents, salesCount: delivered.length,
+      todayCents: sumSince(startToday),
+      last7DaysCents: sumSince(now.getTime() - 7 * 86400000),
+      last30DaysCents: sumSince(now.getTime() - 30 * 86400000),
+      pendingCount: Number(pending.c) || 0, pendingCents: Number(pending.total) || 0,
+      averageTicketCents: delivered.length ? Math.round(totalCents / delivered.length) : 0,
+      note: 'O dinheiro das vendas cai direto na sua chave Pix. O LootLoja não segura saldo: esta carteira é só o resumo das suas vendas confirmadas.',
+    } });
+  }
+  // Minhas vendas: só concluídas (entregues), mais recentes primeiro.
+  if (p === '/api/sales' && method === 'GET') {
+    const rows = await db.all(`SELECT o.id, o.total_cents, o.delivered_at, o.paid_at, o.created_at,
+        pr.name AS product_name, c.name AS customer_name, c.email AS customer_email
+      FROM orders o JOIN products pr ON pr.id=o.product_id
+      LEFT JOIN customers c ON c.id=o.customer_id
+      WHERE o.store_id=? AND o.status='delivered'
+      ORDER BY COALESCE(o.delivered_at, o.created_at) DESC, o.id DESC LIMIT 100`, user.store_id);
+    return sendJson(res, 200, { ok: true, sales: rows.map((o) => ({
+      id: o.id, productName: o.product_name, customerName: o.customer_name,
+      customerEmail: o.customer_email, totalCents: o.total_cents,
+      soldAt: o.delivered_at || o.paid_at || o.created_at })) });
+  }
+
+  // Segurança: trocar senha logado invalida as OUTRAS sessões.
+  if (p === '/api/auth/change-password' && method === 'POST') {
+    const b = await readBody(req);
+    if (await dbRateLimited(`change-password:${user.id}`, 10, 10)) {
+      return fail(res, 429, 'Muitas tentativas. Aguarde alguns minutos.');
+    }
+    const currentPassword = String(b.currentPassword || '').slice(0, 128);
+    const newPassword = String(b.newPassword || '');
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return fail(res, 400, 'A nova senha precisa ter de 8 a 128 caracteres.');
+    }
+    const account = await db.get('SELECT password_hash FROM users WHERE id=?', user.id);
+    if (!account || !verifyPassword(currentPassword, account.password_hash)) {
+      return fail(res, 401, 'Senha atual incorreta.');
+    }
+    const currentTokenHash = tokenHash(cookies(req).lootloja_session || '');
+    await db.transaction(async (tx) => {
+      await tx.run('UPDATE users SET password_hash=? WHERE id=?',
+        hashPassword(newPassword), user.id);
+      await tx.run('DELETE FROM sessions WHERE user_id=? AND token_hash<>?',
+        user.id, currentTokenHash);
+      await tx.run('UPDATE password_resets SET used_at=? WHERE user_id=? AND used_at IS NULL',
+        nowIso(), user.id);
+    });
+    await audit(user.store_id, user.id, 'password_changed_logged_in', {});
+    try {
+      const changedAt = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+      await queueEmail(db, { storeId: user.store_id, to: user.email,
+        template: 'password_changed', data: { name: user.name, changedAt } });
+    } catch (err) { log('error', 'password_changed_email_failed', { error: String(err.message || err) }); }
+    return sendJson(res, 200, { ok: true,
+      message: 'Senha trocada! As outras sessões foram desconectadas. 🔒' });
+  }
+
+  // Suporte: contato configurável por env + FAQ curta.
+  if (p === '/api/support' && method === 'GET') {
+    const support = supportConfig();
+    return sendJson(res, 200, { ok: true, support: {
+      ...support,
+      whatsappUrl: support.whatsapp
+        ? `https://wa.me/${support.whatsapp}?text=${encodeURIComponent(`Olá! Preciso de ajuda com minha loja no LootLoja (código ${user.store_code || ''}).`)}`
+        : null,
+      configured: Boolean(support.whatsapp || support.email),
+      faq: [
+        { q: 'Como recebo o dinheiro das vendas?',
+          a: 'Direto na sua chave Pix configurada em Conta. O LootLoja não fica com o valor nem cobra comissão.' },
+        { q: 'Como ativo ou renovo meu plano?',
+          a: 'Em Planos, pague via Pix e envie o comprovante informando o código da sua loja. A liberação é manual após a conferência.' },
+        { q: 'O comprador pagou. E agora?',
+          a: 'Confira se o Pix caiu, abra Pedidos e toque em "Confirmar pagamento e entregar": um código do estoque é entregue na hora.' },
+        { q: 'Como ganho o selo de loja verificada?',
+          a: 'Em Conta > Verificação, solicite a análise. Se aprovada, o selo ✓ aparece na sua loja pública.' },
+      ],
+    } });
   }
 
   // Produtos — SEMPRE filtrados por store_id do usuário logado (isolamento).
@@ -846,15 +1161,25 @@ async function handleApi(req, res, url) {
     const { fields, error } = validateProductFields(b);
     if (error) return fail(res, 400, error);
     const codes = parseCodes(b.codes);
+    if (fields.promoPriceCents !== null && fields.promoPriceCents >= fields.priceCents) {
+      return fail(res, 400, 'O preço promocional precisa ser menor que o preço normal.');
+    }
     const sub = await getSubscription(user.store_id);
     const count = (await db.get('SELECT COUNT(*) AS c FROM products WHERE store_id=? AND active=TRUE', user.store_id)).c;
     if (sub.max_products !== null && count >= sub.max_products) {
       return fail(res, 403, `Limite do plano ${sub.plan_name}: até ${sub.max_products} produtos. Faça upgrade para cadastrar mais.`);
     }
+    if (fields.featured) {
+      const featuredError = await featuredLimitError(user.store_id, sub);
+      if (featuredError) return fail(res, 403, featuredError);
+    }
     const productId = await db.transaction(async (tx) => {
       const info = await tx.run(
-        'INSERT INTO products(store_id,name,description,category,image_data,image_url,price_cents) VALUES (?,?,?,?,?,?,?) RETURNING id',
-        user.store_id, fields.name, fields.description, fields.category, fields.imageData, fields.imageUrl, fields.priceCents);
+        `INSERT INTO products(store_id,name,description,category,image_data,image_url,price_cents,
+          featured,promo_price_cents,promo_ends_at) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+        user.store_id, fields.name, fields.description, fields.category, fields.imageData,
+        fields.imageUrl, fields.priceCents, fields.featured ? true : false,
+        fields.promoPriceCents, fields.promoEndsAt);
       const id = Number(info.lastInsertRowid);
       for (const code of codes) {
         await tx.run('INSERT INTO stock_codes(store_id,product_id,code) VALUES (?,?,?)', user.store_id, id, code);
@@ -885,13 +1210,27 @@ async function handleApi(req, res, url) {
         return fail(res, 403, `Limite do plano ${sub.plan_name}: até ${sub.max_products} produtos ativos. Pause outro produto ou faça upgrade.`);
       }
     }
+    // Promo precisa continuar menor que o preço final (editado ou atual).
+    const finalPrice = Object.prototype.hasOwnProperty.call(fields, 'priceCents')
+      ? fields.priceCents : Number(existing.price_cents);
+    const finalPromo = Object.prototype.hasOwnProperty.call(fields, 'promoPriceCents')
+      ? fields.promoPriceCents : existing.promo_price_cents;
+    if (finalPromo !== null && finalPromo !== undefined && Number(finalPromo) >= finalPrice) {
+      return fail(res, 400, 'O preço promocional precisa ser menor que o preço normal. Ajuste ou remova a oferta.');
+    }
+    if (fields.featured === true && !isTruthyDb(existing.featured)) {
+      const sub = await getSubscription(user.store_id);
+      const featuredError = await featuredLimitError(user.store_id, sub, productId);
+      if (featuredError) return fail(res, 403, featuredError);
+    }
     const columns = { name: 'name', description: 'description', category: 'category',
-      imageData: 'image_data', imageUrl: 'image_url', priceCents: 'price_cents', active: 'active' };
+      imageData: 'image_data', imageUrl: 'image_url', priceCents: 'price_cents', active: 'active',
+      featured: 'featured', promoPriceCents: 'promo_price_cents', promoEndsAt: 'promo_ends_at' };
     const sets = []; const params = [];
     for (const [key, column] of Object.entries(columns)) {
       if (Object.prototype.hasOwnProperty.call(fields, key)) {
         sets.push(`${column}=?`);
-        params.push(key === 'active' ? (fields.active ? true : false) : fields[key]);
+        params.push(key === 'active' || key === 'featured' ? (fields[key] ? true : false) : fields[key]);
       }
     }
     if (sets.length) {
@@ -1053,8 +1392,11 @@ async function handleApi(req, res, url) {
         `SELECT * FROM stock_codes WHERE product_id=? AND store_id=? AND status='available' ORDER BY id LIMIT 1${lock}`,
         product.id, user.store_id);
       const info = await tx.run(
-        'INSERT INTO orders(store_id,product_id,customer_id,status,total_cents,delivered_code) VALUES (?,?,?,?,?,?) RETURNING id',
-        user.store_id, product.id, customerId, code ? 'delivered' : 'paid', product.price_cents, code ? code.code : null);
+        `INSERT INTO orders(store_id,product_id,customer_id,status,total_cents,delivered_code,
+          paid_at,delivered_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`,
+        user.store_id, product.id, customerId, code ? 'delivered' : 'paid',
+        promoState(product).effectivePriceCents, code ? code.code : null,
+        nowIso(), code ? nowIso() : null, nowIso());
       const orderId = Number(info.lastInsertRowid);
       if (code) await tx.run("UPDATE stock_codes SET status='delivered', delivered_order_id=? WHERE id=?", orderId, code.id);
       return tx.get(`SELECT id, product_id, customer_id, status, total_cents,
@@ -1188,6 +1530,48 @@ async function handleApi(req, res, url) {
       { requestId, txid: request.txid, decidedBy: user.email });
     return sendJson(res, 200, { ok: true,
       message: approve ? 'Pagamento aprovado. Plano liberado por 30 dias.' : 'Solicitação recusada.' });
+  }
+
+  // Verificação de lojas: admin aprova/recusa a solicitação do vendedor.
+  if (p === '/api/admin/verifications' && method === 'GET') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem ver as verificações.');
+    const rows = await db.all(`SELECT v.id, v.status, v.requested_at, v.decided_at,
+        v.decided_by_email, s.name AS store_name, s.slug, s.code AS store_code,
+        s.verification_status, u.email AS owner_email,
+        (SELECT COUNT(*) FROM products pr WHERE pr.store_id=s.id) AS product_count
+      FROM store_verifications v
+      JOIN stores s ON s.id=v.store_id
+      JOIN users u ON u.id=s.owner_user_id
+      ORDER BY CASE WHEN v.status='pending' THEN 0 ELSE 1 END, v.id DESC LIMIT 100`);
+    return sendJson(res, 200, { ok: true, verifications: rows.map((r) => ({
+      id: r.id, status: r.status, requestedAt: r.requested_at,
+      decidedAt: r.decided_at, decidedBy: r.decided_by_email,
+      storeName: r.store_name, storeSlug: r.slug, storeCode: r.store_code,
+      verificationStatus: r.verification_status, ownerEmail: r.owner_email,
+      productCount: Number(r.product_count) || 0 })) });
+  }
+  const verificationDecide = p.match(/^\/api\/admin\/verifications\/(\d+)\/(approve|reject)$/);
+  if (verificationDecide && method === 'POST') {
+    if (!pix.isAdmin(user.email)) return fail(res, 403, 'Apenas administradores podem decidir verificações.');
+    const requestId = Number(verificationDecide[1]);
+    const approve = verificationDecide[2] === 'approve';
+    const request = await db.get('SELECT * FROM store_verifications WHERE id=?', requestId);
+    if (!request) return fail(res, 404, 'Solicitação de verificação não encontrada.');
+    if (request.status !== 'pending') return fail(res, 409, 'Esta solicitação já foi decidida.');
+    await db.transaction(async (tx) => {
+      const upd = await tx.run(
+        "UPDATE store_verifications SET status=?, decided_at=?, decided_by_email=? WHERE id=? AND status='pending'",
+        approve ? 'approved' : 'rejected', nowIso(), user.email, requestId);
+      if (Number(upd.changes) === 0) throw new Error('solicitação já decidida');
+      await tx.run('UPDATE stores SET verification_status=? WHERE id=?',
+        approve ? 'verified' : 'rejected', request.store_id);
+    });
+    await audit(request.store_id, user.id,
+      approve ? 'store_verification_approved' : 'store_verification_rejected',
+      { requestId, decidedBy: user.email });
+    return sendJson(res, 200, { ok: true,
+      message: approve ? 'Loja verificada! O selo ✓ já aparece na loja pública.'
+        : 'Solicitação recusada. O vendedor pode solicitar de novo depois.' });
   }
 
   // Administração de lojas: listar/buscar, ativar plano pelo código e

@@ -71,6 +71,11 @@ const SQLITE_SCHEMA = `
     pix_key TEXT,
     pix_receiver_name TEXT,
     pix_receiver_city TEXT,
+    logo_data TEXT,
+    logo_url TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    verification_status TEXT NOT NULL DEFAULT 'none'
+      CHECK (verification_status IN ('none','pending','verified','rejected')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS memberships (
@@ -125,6 +130,10 @@ const SQLITE_SCHEMA = `
     image_data TEXT,
     image_url TEXT,
     price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    featured INTEGER NOT NULL DEFAULT 0,
+    promo_price_cents INTEGER CHECK (promo_price_cents IS NULL OR promo_price_cents >= 0),
+    promo_ends_at TEXT,
+    views_count INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -242,6 +251,18 @@ const SQLITE_SCHEMA = `
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
+  CREATE TABLE IF NOT EXISTS store_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+    decided_at TEXT,
+    decided_by_email TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_store_verifications_status
+    ON store_verifications(status, id);
+  CREATE INDEX IF NOT EXISTS idx_store_verifications_store
+    ON store_verifications(store_id, id DESC);
 `;
 
 function createSqliteDb(dbPath = DB_PATH) {
@@ -282,6 +303,16 @@ function createSqliteDb(dbPath = DB_PATH) {
       }
     }
   }
+  // Perfil público, verificação, destaques, oferta do dia e visualizações.
+  addColumn('stores', 'logo_data', 'logo_data TEXT');
+  addColumn('stores', 'logo_url', 'logo_url TEXT');
+  addColumn('stores', 'description', "description TEXT NOT NULL DEFAULT ''");
+  addColumn('stores', 'verification_status',
+    "verification_status TEXT NOT NULL DEFAULT 'none'");
+  addColumn('products', 'featured', 'featured INTEGER NOT NULL DEFAULT 0');
+  addColumn('products', 'promo_price_cents', 'promo_price_cents INTEGER');
+  addColumn('products', 'promo_ends_at', 'promo_ends_at TEXT');
+  addColumn('products', 'views_count', 'views_count INTEGER NOT NULL DEFAULT 0');
   addColumn('customers', 'whatsapp', 'whatsapp TEXT');
   addColumn('orders', 'access_token_hash', 'access_token_hash TEXT');
   addColumn('orders', 'txid', 'txid TEXT');
@@ -344,6 +375,11 @@ const PG_SCHEMA = `
     pix_key text,
     pix_receiver_name text,
     pix_receiver_city text,
+    logo_data text,
+    logo_url text,
+    description text NOT NULL DEFAULT '',
+    verification_status text NOT NULL DEFAULT 'none'
+      CHECK (verification_status IN ('none','pending','verified','rejected')),
     created_at timestamptz NOT NULL DEFAULT now()
   );
   -- Migração idempotente: Pix da loja pública do vendedor.
@@ -351,6 +387,10 @@ const PG_SCHEMA = `
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_name text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS pix_receiver_city text;
   ALTER TABLE stores ADD COLUMN IF NOT EXISTS code text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_data text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS logo_url text;
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
+  ALTER TABLE stores ADD COLUMN IF NOT EXISTS verification_status text NOT NULL DEFAULT 'none';
   CREATE UNIQUE INDEX IF NOT EXISTS idx_stores_code ON stores(code) WHERE code IS NOT NULL AND code <> '';
   CREATE TABLE IF NOT EXISTS memberships (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -404,6 +444,10 @@ const PG_SCHEMA = `
     image_data text,
     image_url text,
     price_cents integer NOT NULL CHECK (price_cents >= 0),
+    featured boolean NOT NULL DEFAULT false,
+    promo_price_cents integer CHECK (promo_price_cents IS NULL OR promo_price_cents >= 0),
+    promo_ends_at timestamptz,
+    views_count integer NOT NULL DEFAULT 0,
     active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now()
   );
@@ -412,6 +456,10 @@ const PG_SCHEMA = `
   ALTER TABLE products ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '';
   ALTER TABLE products ADD COLUMN IF NOT EXISTS image_data text;
   ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS featured boolean NOT NULL DEFAULT false;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_price_cents integer;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS promo_ends_at timestamptz;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS views_count integer NOT NULL DEFAULT 0;
   CREATE TABLE IF NOT EXISTS stock_codes (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
@@ -538,6 +586,18 @@ const PG_SCHEMA = `
     created_at timestamptz NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS idx_plan_activations_store ON plan_activations(store_id, id DESC);
+  CREATE TABLE IF NOT EXISTS store_verifications (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    decided_at timestamptz,
+    decided_by_email text
+  );
+  CREATE INDEX IF NOT EXISTS idx_store_verifications_status
+    ON store_verifications(status, id);
+  CREATE INDEX IF NOT EXISTS idx_store_verifications_store
+    ON store_verifications(store_id, id DESC);
 `;
 
 // RLS ligado em todas as tabelas, sem políticas públicas: no Supabase isso
@@ -563,6 +623,7 @@ const PG_RLS = `
   ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
   ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
   ALTER TABLE plan_activations ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE store_verifications ENABLE ROW LEVEL SECURITY;
 `;
 
 function toPgPlaceholders(sql) {

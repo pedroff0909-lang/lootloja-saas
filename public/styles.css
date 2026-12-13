@@ -479,3 +479,75 @@ input:focus{outline:none;border-color:var(--neon);box-shadow:0 0 0 4px rgba(34,2
   .admin-summary{grid-template-columns:repeat(4,1fr)}
   .admin-search{grid-template-columns:1fr auto;align-items:end}
 }
+
+/* ---------- Conta, carteira, perfil e verificação ---------- */
+.account-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+.account-tabs button{
+  border:1px solid var(--border);background:rgba(255,255,255,.04);color:var(--muted);
+  border-radius:999px;padding:10px 16px;font-weight:800;min-height:44px;
+}
+.account-tabs button[aria-selected="true"]{color:#04150c;background:var(--grad);border-color:transparent}
+.admin-tabs{grid-template-columns:1fr 1fr 1fr}
+.subsection-title{font-size:20px;font-weight:900;margin:26px 0 14px}
+.verified-badge{
+  display:inline-flex;align-items:center;gap:6px;justify-self:start;
+  color:var(--neon);background:rgba(34,255,154,.1);border:1px solid rgba(34,255,154,.45);
+  border-radius:999px;padding:6px 13px;font-size:13.5px;font-weight:900;margin:0 0 18px;
+}
+.profile-head{display:flex;gap:16px;align-items:center}
+.profile-head strong{font-size:19px}
+.profile-head .verified-badge{margin:6px 0}
+.store-logo-preview{
+  flex:0 0 auto;display:grid;place-items:center;width:72px;height:72px;font-size:34px;
+  border-radius:20px;overflow:hidden;background:linear-gradient(145deg,rgba(34,255,154,.2),rgba(139,92,246,.3));
+  border:1px solid var(--border);
+}
+.store-logo-preview img{width:100%;height:100%;object-fit:cover}
+.wallet-grid{grid-template-columns:repeat(2,1fr)}
+@media(min-width:860px){.wallet-grid{grid-template-columns:repeat(3,1fr)}}
+.security-box{display:grid;gap:8px;margin-bottom:18px}
+.faq-list{display:grid;gap:10px}
+.faq-item{
+  background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:16px 18px;
+}
+.faq-item summary{font-weight:800;cursor:pointer}
+.faq-item p{color:var(--muted);margin-top:10px;line-height:1.55}
+.check-field{
+  display:flex;gap:12px;align-items:flex-start;cursor:pointer;
+  background:rgba(251,191,36,.06);border:1px solid rgba(251,191,36,.35);
+  border-radius:16px;padding:16px;font-weight:700;
+}
+.check-field input{width:22px;height:22px;flex:0 0 auto;accent-color:#fbbf24}
+.check-field small{color:var(--muted);font-weight:600}
+.promo-field{
+  border:1px solid rgba(251,113,133,.4);background:rgba(251,113,133,.05);
+  border-radius:16px;padding:16px;display:grid;gap:12px;min-width:0;
+}
+.promo-field legend{font-weight:900;padding:0 8px}
+.featured-chip{color:#fbbf24;border-color:rgba(251,191,36,.55);background:rgba(251,191,36,.1)}
+.promo-chip{color:#fb7185;border-color:rgba(251,113,133,.55);background:rgba(251,113,133,.1)}
+.old-price{color:var(--muted);font-size:.82em;font-weight:700}
+
+/* ---------- Loja pública: perfil, favoritos, destaques ---------- */
+.store-profile-head{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.store-profile-head .verified-badge{margin:0}
+.store-logo{
+  display:grid;place-items:center;width:76px;height:76px;border-radius:22px;overflow:hidden;
+  border:1px solid var(--border);background:rgba(255,255,255,.05);flex:0 0 auto;
+}
+.store-logo img{width:100%;height:100%;object-fit:cover}
+.store-description{color:var(--muted);font-size:17px;line-height:1.6;max-width:640px;margin-top:12px}
+.store-section-title{font-size:24px;font-weight:900;margin:28px 0 16px}
+.store-card{position:relative}
+.favorite-btn{
+  position:absolute;top:12px;right:12px;z-index:2;width:44px;height:44px;
+  display:grid;place-items:center;border-radius:999px;font-size:22px;line-height:1;
+  border:1px solid var(--border);background:rgba(7,11,26,.78);color:#fff;
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+}
+.favorite-btn.is-favorite{color:#fb7185;border-color:rgba(251,113,133,.7)}
+.favorites-toggle{min-height:52px;align-self:end}
+.favorites-toggle.active-toggle{color:#fb7185;border-color:rgba(251,113,133,.7)}
+@media(min-width:640px){
+  .store-tools{grid-template-columns:1fr 200px 200px auto}
+}

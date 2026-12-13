@@ -97,14 +97,15 @@
       <button type="button" data-section="overview" aria-current="page" aria-label="Visão geral"><span class="nav-icon" aria-hidden="true">🏠</span><span class="nav-label">Início</span></button>
       <button type="button" data-section="products" aria-label="Produtos"><span class="nav-icon" aria-hidden="true">📦</span><span class="nav-label">Produtos</span></button>
       <button type="button" data-section="orders" aria-label="Pedidos"><span class="nav-icon" aria-hidden="true">🧾</span><span class="nav-label">Pedidos</span></button>
-      <button type="button" data-section="plans" aria-label="Planos"><span class="nav-icon" aria-hidden="true">👑</span><span class="nav-label">Planos</span></button>
-      <button type="button" data-section="settings" aria-label="Configurações"><span class="nav-icon" aria-hidden="true">⚙️</span><span class="nav-label">Config.</span></button>
+      <button type="button" data-section="wallet" aria-label="Minha carteira"><span class="nav-icon" aria-hidden="true">👛</span><span class="nav-label">Carteira</span></button>
+      <button type="button" data-section="settings" aria-label="Minha conta"><span class="nav-icon" aria-hidden="true">👤</span><span class="nav-label">Conta</span></button>
       <button type="button" data-section="admin" id="adminNav" hidden aria-label="Administração"><span class="nav-icon" aria-hidden="true">🛡️</span><span class="nav-label">Admin</span></button>
     </nav>
 
     <div class="panel-body">
       <div class="panel-section" data-panel="overview">
         <h2 id="hello" class="ph-mask"></h2>
+        <p id="verifiedBadge" class="verified-badge" hidden>✓ Loja verificada</p>
         <div class="stat-grid">
           <article class="stat-card plan-card">
             <span class="stat-icon" aria-hidden="true">👑</span>
@@ -118,9 +119,9 @@
             <button type="button" class="link-btn" data-goto="products">Gerenciar produtos →</button>
           </article>
           <article class="stat-card">
-            <span class="stat-icon" aria-hidden="true">💸</span>
-            <p><strong>0% de comissão</strong> nas suas vendas</p>
-            <span class="stat-note">Você fica com tudo que vender</span>
+            <span class="stat-icon" aria-hidden="true">👛</span>
+            <p><strong id="statWallet">R$ 0,00</strong> vendidos no total</p>
+            <button type="button" class="link-btn" data-goto="wallet">Minha carteira e vendas →</button>
           </article>
         </div>
         <article class="store-link-card store-code-card">
@@ -198,6 +199,22 @@
               <input name="imageUrl" type="url" inputmode="url" placeholder="https://exemplo.com/foto.jpg" maxlength="500">
             </label>
           </div>
+          <label class="check-field">
+            <input type="checkbox" name="featured" id="featuredInput">
+            <span>⭐ Destacar na loja pública <small id="featuredHint">(limite do seu plano)</small></span>
+          </label>
+          <fieldset class="promo-field">
+            <legend>🔥 Oferta do dia (opcional)</legend>
+            <div class="form-row">
+              <label>Preço promocional (R$)
+                <input name="promoPrice" inputmode="decimal" placeholder="Ex.: 14,90">
+              </label>
+              <label>Válida até
+                <input name="promoEndsAt" type="datetime-local">
+              </label>
+            </div>
+            <p class="form-hint">Menor que o preço normal. Na loja aparece o preço antigo riscado com contagem regressiva; quando vencer, volta ao preço normal sozinho. Deixe vazio para não ter oferta.</p>
+          </fieldset>
           <label>Estoque — códigos de entrega automática
             <textarea name="codes" id="codesInput" rows="5"
               placeholder="Cole um código por linha:&#10;CODIGO-1111&#10;CODIGO-2222&#10;CODIGO-3333"></textarea>
@@ -209,6 +226,28 @@
           </div>
         </form>
         <ul id="products" class="product-grid"></ul>
+      </div>
+
+      <div class="panel-section" data-panel="wallet" hidden>
+        <h2>Minha carteira</h2>
+        <p class="section-sub">Resumo das suas vendas confirmadas. O dinheiro cai <strong>direto na sua chave Pix</strong> — o LootLoja não segura saldo nem cobra comissão.</p>
+        <div class="stat-grid wallet-grid">
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">💰</span>
+            <p><strong id="walletTotal">R$ 0,00</strong></p><span class="stat-note">Total vendido</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">📅</span>
+            <p><strong id="walletToday">R$ 0,00</strong></p><span class="stat-note">Vendas de hoje</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">🗓️</span>
+            <p><strong id="wallet7">R$ 0,00</strong></p><span class="stat-note">Últimos 7 dias</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">📆</span>
+            <p><strong id="wallet30">R$ 0,00</strong></p><span class="stat-note">Últimos 30 dias</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">⏳</span>
+            <p><strong id="walletPending">0</strong></p><span class="stat-note" id="walletPendingNote">Pedidos aguardando confirmação</span></article>
+          <article class="stat-card"><span class="stat-icon" aria-hidden="true">🧾</span>
+            <p><strong id="walletTicket">R$ 0,00</strong></p><span class="stat-note" id="walletTicketNote">Ticket médio</span></article>
+        </div>
+        <h3 class="subsection-title">Minhas vendas</h3>
+        <p class="section-sub">Vendas concluídas e entregues, mais recentes primeiro.</p>
+        <div id="salesList" class="orders-list"></div>
       </div>
 
       <div class="panel-section" data-panel="plans" hidden>
@@ -269,44 +308,125 @@
       </div>
 
       <div class="panel-section" data-panel="settings" hidden>
-        <h2>Configurações da loja</h2>
-        <p class="section-sub">Configure a chave Pix que vai receber as vendas da sua loja pública. O dinheiro cai direto na sua conta — o LootLoja não fica com nada.</p>
-        <form id="settingsForm" class="product-form">
-          <label>Nome da loja
-            <input name="name" maxlength="120" required>
-          </label>
-          <label>Chave Pix da loja
-            <input name="pixKey" placeholder="E-mail, CPF, CNPJ, celular +55… ou chave aleatória" maxlength="77" autocomplete="off">
-          </label>
-          <div class="form-row">
-            <label>Nome do recebedor
-              <input name="pixReceiverName" placeholder="Como aparece no banco" maxlength="120">
+        <h2>Minha conta</h2>
+        <div class="tabs account-tabs" role="tablist" aria-label="Áreas da conta">
+          <button type="button" role="tab" aria-selected="true" data-account-tab="profile">👤 Perfil</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-account-tab="pix">💚 Pix da loja</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-account-tab="verification">✓ Verificação</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-account-tab="security">🔒 Segurança</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-account-tab="support">🛟 Suporte</button>
+        </div>
+
+        <div data-account-panel="profile">
+          <p class="section-sub">É assim que sua loja aparece para os clientes na loja pública.</p>
+          <form id="profileForm" class="product-form">
+            <div class="profile-head">
+              <span id="profileLogoPreview" class="store-logo-preview ph-no-capture" aria-hidden="true">🎮</span>
+              <div>
+                <strong id="profileStoreName" class="ph-mask">Sua loja</strong>
+                <p id="profileVerified" class="verified-badge" hidden>✓ Loja verificada</p>
+                <p class="form-hint">Código da loja: <code id="storeCodeProfile">LL-······</code>
+                  <button type="button" class="link-btn" data-copy-store-code>Copiar</button></p>
+              </div>
+            </div>
+            <label>Nome da loja
+              <input name="name" maxlength="120" required>
             </label>
-            <label>Cidade do recebedor
-              <input name="pixReceiverCity" placeholder="Ex.: São Paulo" maxlength="80">
+            <label>Descrição pública
+              <textarea name="description" rows="3" maxlength="500"
+                placeholder="Ex.: Códigos e gift cards com entrega rápida, todos os dias das 8h às 23h."></textarea>
             </label>
+            <div class="image-field">
+              <span class="field-label">Logo / foto da loja</span>
+              <div id="logoPreview" class="image-preview" hidden>
+                <img id="logoPreviewImg" class="ph-no-capture" alt="Prévia da logo da loja">
+                <button type="button" class="btn-ghost danger" id="removeLogo">Remover logo</button>
+              </div>
+              <label class="upload-btn" for="logoInput">📷 Escolher logo da galeria</label>
+              <input type="file" id="logoInput" class="ph-no-capture" accept="image/jpeg,image/png,image/webp" hidden>
+              <p class="form-hint">A imagem é comprimida no seu celular antes de enviar.</p>
+              <label>…ou cole a URL de uma imagem
+                <input name="logoUrl" type="url" inputmode="url" placeholder="https://exemplo.com/logo.jpg" maxlength="500">
+              </label>
+            </div>
+            <button class="btn-primary">Salvar perfil</button>
+          </form>
+          <article class="store-link-card">
+            <h3>🔗 Link da sua loja pública</h3>
+            <label>Endereço da loja
+              <input id="storeLinkSettings" readonly value="">
+            </label>
+            <div class="row">
+              <button type="button" class="btn-primary" id="copyStoreLinkSettings">Copiar link</button>
+              <a class="btn-ghost btn-link" id="whatsStoreLinkSettings" href="#" target="_blank" rel="noopener">Compartilhar no WhatsApp</a>
+            </div>
+          </article>
+          <div class="quick-actions">
+            <button type="button" class="btn-ghost" data-goto="plans">👑 Meu plano e upgrade</button>
+            <button type="button" class="btn-ghost danger" id="logoutAccount">Sair da conta</button>
           </div>
-          <p class="form-hint stock-hint">Sem chave Pix, sua loja pública mostra os produtos, mas a compra fica indisponível. Confira a chave com cuidado: pagamento enviado para chave errada não volta.</p>
-          <button class="btn-primary">Salvar configurações</button>
-        </form>
-        <article class="store-link-card store-code-card">
-          <h3>🏷️ Código da sua loja</h3>
-          <p class="section-sub">Informe este código ao suporte para ativar ou renovar o plano.</p>
-          <div class="store-code-row">
-            <code id="storeCodeSettings" class="store-code">LL-······</code>
-            <button type="button" class="btn-primary" data-copy-store-code>Copiar código</button>
+        </div>
+
+        <div data-account-panel="pix" hidden>
+          <p class="section-sub">Configure a chave Pix que recebe as vendas da sua loja pública. O dinheiro cai direto na sua conta — o LootLoja não fica com nada.</p>
+          <form id="settingsForm" class="product-form">
+            <label>Nome da loja
+              <input name="name" maxlength="120" required>
+            </label>
+            <label>Chave Pix da loja
+              <input name="pixKey" placeholder="E-mail, CPF, CNPJ, celular +55… ou chave aleatória" maxlength="77" autocomplete="off">
+            </label>
+            <div class="form-row">
+              <label>Nome do recebedor
+                <input name="pixReceiverName" placeholder="Como aparece no banco" maxlength="120">
+              </label>
+              <label>Cidade do recebedor
+                <input name="pixReceiverCity" placeholder="Ex.: São Paulo" maxlength="80">
+              </label>
+            </div>
+            <p class="form-hint stock-hint">Sem chave Pix, sua loja pública mostra os produtos, mas a compra fica indisponível. Confira a chave com cuidado: pagamento enviado para chave errada não volta.</p>
+            <button class="btn-primary">Salvar Pix da loja</button>
+          </form>
+          <article class="store-link-card store-code-card">
+            <h3>🏷️ Código da sua loja</h3>
+            <p class="section-sub">Informe este código ao suporte para ativar ou renovar o plano.</p>
+            <div class="store-code-row">
+              <code id="storeCodeSettings" class="store-code">LL-······</code>
+              <button type="button" class="btn-primary" data-copy-store-code>Copiar código</button>
+            </div>
+          </article>
+        </div>
+
+        <div data-account-panel="verification" hidden>
+          <h3 class="subsection-title">✓ Verificar conta</h3>
+          <p class="section-sub">Loja verificada ganha o selo <strong>✓</strong> na loja pública e passa mais confiança para quem compra. Não pedimos documento nem foto de documento: você solicita e a equipe analisa sua loja.</p>
+          <div id="verificationBox" class="account-area" aria-live="polite"></div>
+        </div>
+
+        <div data-account-panel="security" hidden>
+          <h3 class="subsection-title">🔒 Segurança</h3>
+          <div class="account-area security-box">
+            <p>E-mail da conta: <strong id="securityEmail" class="ph-mask">—</strong></p>
+            <p id="securityPlan" class="ph-mask"></p>
           </div>
-        </article>
-        <article class="store-link-card">
-          <h3>🔗 Link da sua loja pública</h3>
-          <label>Endereço da loja
-            <input id="storeLinkSettings" readonly value="">
-          </label>
-          <div class="row">
-            <button type="button" class="btn-primary" id="copyStoreLinkSettings">Copiar link</button>
-            <a class="btn-ghost btn-link" id="whatsStoreLinkSettings" href="#" target="_blank" rel="noopener">Compartilhar no WhatsApp</a>
-          </div>
-        </article>
+          <form id="changePasswordForm" class="product-form">
+            <label>Senha atual
+              <input name="currentPassword" type="password" autocomplete="current-password" required>
+            </label>
+            <label>Nova senha
+              <input name="newPassword" type="password" placeholder="Mínimo 8 caracteres" autocomplete="new-password" required>
+            </label>
+            <p class="form-hint">Ao trocar, as outras sessões (outros aparelhos) são desconectadas na hora.</p>
+            <button class="btn-primary">Trocar senha</button>
+          </form>
+        </div>
+
+        <div data-account-panel="support" hidden>
+          <h3 class="subsection-title">🛟 Suporte</h3>
+          <div id="supportBox" class="account-area" aria-live="polite"></div>
+          <h3 class="subsection-title">Perguntas frequentes</h3>
+          <div id="supportFaq" class="faq-list"></div>
+        </div>
       </div>
 
       <div class="panel-section" data-panel="admin" hidden>
@@ -314,11 +434,17 @@
         <div class="tabs admin-tabs" role="tablist" aria-label="Área administrativa">
           <button type="button" role="tab" aria-selected="true" data-admin-tab="approvals">✅ Aprovações Pix</button>
           <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="stores">🏪 Lojas e planos</button>
+          <button type="button" role="tab" aria-selected="false" tabindex="-1" data-admin-tab="verifications">✓ Verificações</button>
         </div>
 
         <div data-admin-panel="approvals">
           <p class="section-sub">Confira o pagamento no app do Nubank (valor e txid) antes de aprovar. Aprovar libera o plano por 30 dias.</p>
           <div id="adminRequests" class="admin-requests"></div>
+        </div>
+
+        <div data-admin-panel="verifications" hidden>
+          <p class="section-sub">Vendedores que pediram o selo de loja verificada. Aprove só lojas que você reconhece como reais — o selo ✓ aparece na loja pública.</p>
+          <div id="adminVerifications" class="admin-requests"></div>
         </div>
 
         <div data-admin-panel="stores" hidden>
