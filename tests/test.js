@@ -80,7 +80,69 @@ async function main() {
     assert.strictEqual(r.status, 404);
     ok('ISOLAMENTO: usuário B não acessa produto/pedido da loja A');
 
-    for (let i = 2; i <= 5; i++) {
+    // Cadastro completo: descrição, categoria, imagem e estoque em linhas.
+    const tinyJpeg = 'data:image/jpeg;base64,' + Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]).toString('base64');
+    r = await a('/api/products', post({
+      name: 'Robux 800', priceCents: 3990, category: 'Roblox',
+      description: '800 Robux entregues por código, na hora.',
+      imageData: tinyJpeg,
+      codes: 'ROBUX-001\nROBUX-002\n\nROBUX-003\nROBUX-001',
+    }));
+    assert.strictEqual(r.status, 201, JSON.stringify(r.data));
+    const productFull = r.data.product.id;
+    assert.strictEqual(r.data.product.category, 'Roblox');
+    assert.strictEqual(r.data.product.description, '800 Robux entregues por código, na hora.');
+    assert.strictEqual(r.data.product.image_data, tinyJpeg);
+    assert.strictEqual(Number(r.data.product.stock_available), 3, 'códigos por linha, sem duplicar');
+    ok('produto completo: descrição, categoria, imagem e estoque por linhas');
+
+    r = await a('/api/products', post({ name: 'Foto falsa', priceCents: 100, imageData: 'data:image/jpeg;base64,SGVsbG8=' }));
+    assert.strictEqual(r.status, 400, 'assinatura da imagem é conferida');
+    r = await a('/api/products', post({ name: 'Foto executável', priceCents: 100, imageData: 'data:text/html;base64,PHNjcmlwdD4=' }));
+    assert.strictEqual(r.status, 400, 'só jpeg/png/webp');
+    const bigJpeg = 'data:image/jpeg;base64,' + Buffer.concat(
+      [Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(401 * 1024)]).toString('base64');
+    r = await a('/api/products', post({ name: 'Foto gigante', priceCents: 100, imageData: bigJpeg }));
+    assert.strictEqual(r.status, 400, 'imagem acima de 400 KB é recusada');
+    assert.match(r.data.error, /400 KB/);
+    r = await a('/api/products', post({ name: 'URL ruim', priceCents: 100, imageUrl: 'javascript:alert(1)' }));
+    assert.strictEqual(r.status, 400, 'URL de imagem só http/https');
+    ok('imagem inválida, grande ou URL perigosa são recusadas');
+
+    // Edição + mais estoque depois.
+    r = await a(`/api/products/${productFull}`, { method: 'PATCH', body: JSON.stringify({
+      name: 'Robux 800 — promoção', priceCents: 3490, category: 'Roblox',
+      description: 'Descrição nova.', imageUrl: 'https://exemplo.com/robux.jpg', imageData: null }) });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.product.name, 'Robux 800 — promoção');
+    assert.strictEqual(r.data.product.price_cents, 3490);
+    assert.strictEqual(r.data.product.image_data, null);
+    assert.strictEqual(r.data.product.image_url, 'https://exemplo.com/robux.jpg');
+    r = await a(`/api/products/${productFull}/codes`, post({ codes: 'ROBUX-004\nROBUX-005' }));
+    assert.strictEqual(r.status, 201); assert.strictEqual(r.data.added, 2);
+    assert.strictEqual(r.data.stockAvailable, 5);
+    r = await a('/api/products');
+    const listed = r.data.products.find((x) => x.id === productFull);
+    assert.strictEqual(Number(listed.stock_available), 5);
+    assert.strictEqual(listed.category, 'Roblox');
+    ok('editar produto e adicionar mais códigos atualiza o estoque');
+
+    // Pausar/reativar e isolamento na edição/estoque/exclusão.
+    r = await b(`/api/products/${productFull}`, { method: 'PATCH', body: JSON.stringify({ name: 'Hackeado' }) });
+    assert.strictEqual(r.status, 404, 'B não edita produto de A');
+    r = await b(`/api/products/${productFull}/codes`, post({ codes: ['CODIGO-DO-BETO'] }));
+    assert.strictEqual(r.status, 404, 'B não coloca estoque no produto de A');
+    r = await b(`/api/products/${productFull}`, { method: 'DELETE' });
+    assert.strictEqual(r.status, 404, 'B não exclui produto de A');
+    r = await a(`/api/products/${productFull}`, { method: 'PATCH', body: JSON.stringify({ active: false }) });
+    assert.strictEqual(r.status, 200);
+    assert.ok(r.data.product.active === false || r.data.product.active === 0);
+    r = await a(`/api/products/${productFull}`, { method: 'PATCH', body: JSON.stringify({ active: true }) });
+    assert.strictEqual(r.status, 200);
+    assert.ok(r.data.product.active === true || r.data.product.active === 1);
+    ok('ISOLAMENTO na edição/estoque/exclusão + pausar e reativar');
+
+    for (let i = 3; i <= 5; i++) {
       r = await a('/api/products', post({ name: `Produto ${i}`, priceCents: 1000 }));
       assert.strictEqual(r.status, 201);
     }
@@ -115,6 +177,17 @@ async function main() {
 
     r = await a('/api/products', post({ name: 'Produto 6', priceCents: 1000 }));
     assert.strictEqual(r.status, 201); ok('após upgrade Pro, limite maior libera novo produto');
+
+    r = await a('/api/products', post({ name: 'Produto temporário', priceCents: 500 }));
+    const tempProduct = r.data.product.id;
+    r = await a(`/api/products/${tempProduct}`, { method: 'DELETE' });
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.data.deleted, true);
+    r = await a(`/api/products/${tempProduct}`);
+    assert.strictEqual(r.status, 404, 'produto excluído some');
+    r = await a(`/api/products/${productA}`, { method: 'DELETE' });
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.data.paused, true,
+      'produto com pedido é pausado, não excluído');
+    ok('excluir produto sem pedidos apaga; com pedidos, pausa mantendo histórico');
 
     const anon = client();
     r = await anon('/api/auth/login', post({ email: ANA, password: 'errada123' }));

@@ -97,6 +97,9 @@ const SQLITE_SCHEMA = `
     store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    image_data TEXT,
+    image_url TEXT,
     price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -195,6 +198,13 @@ function createSqliteDb(dbPath = DB_PATH) {
   const raw = new DatabaseSync(dbPath);
   raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   raw.exec(SQLITE_SCHEMA);
+  // Migração idempotente para bancos SQLite criados antes de categoria/imagem
+  // (o SQLite não tem ADD COLUMN IF NOT EXISTS, então conferimos as colunas).
+  const productColumns = new Set(
+    raw.prepare('PRAGMA table_info(products)').all().map((c) => c.name));
+  if (!productColumns.has('category')) raw.exec("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''");
+  if (!productColumns.has('image_data')) raw.exec('ALTER TABLE products ADD COLUMN image_data TEXT');
+  if (!productColumns.has('image_url')) raw.exec('ALTER TABLE products ADD COLUMN image_url TEXT');
   const seed = raw.prepare(
     'INSERT INTO plans(code,name,price_cents,max_products,description) VALUES (?,?,?,?,?) ON CONFLICT(code) DO NOTHING');
   for (const plan of PLANS) seed.run(...plan);
@@ -290,11 +300,18 @@ const PG_SCHEMA = `
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name text NOT NULL,
     description text NOT NULL DEFAULT '',
+    category text NOT NULL DEFAULT '',
+    image_data text,
+    image_url text,
     price_cents integer NOT NULL CHECK (price_cents >= 0),
     active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS idx_products_store ON products(store_id, active);
+  -- Migração idempotente para bancos criados antes de categoria/imagem.
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '';
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS image_data text;
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
   CREATE TABLE IF NOT EXISTS stock_codes (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,

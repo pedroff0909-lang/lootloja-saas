@@ -86,11 +86,18 @@ CREATE TABLE IF NOT EXISTS users (
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
     name text NOT NULL,
     description text NOT NULL DEFAULT '',
+    category text NOT NULL DEFAULT '',
+    image_data text,
+    image_url text,
     price_cents integer NOT NULL CHECK (price_cents >= 0),
     active boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS idx_products_store ON products(store_id, active);
+-- Migração idempotente para bancos criados antes de categoria/imagem do produto.
+ALTER TABLE products ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '';
+ALTER TABLE products ADD COLUMN IF NOT EXISTS image_data text;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url text;
   CREATE TABLE IF NOT EXISTS stock_codes (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store_id bigint NOT NULL REFERENCES stores(id) ON DELETE CASCADE,

@@ -122,14 +122,61 @@
 
       <div class="panel-section" data-panel="products" hidden>
         <h2>Produtos</h2>
+        <p class="section-sub">Cadastre com foto, descrição e estoque de códigos — a entrega para o comprador é automática.</p>
         <form id="productForm" class="product-form">
-          <label>Nome do produto
-            <input name="name" placeholder="Ex.: Robux 800 — entrega automática" required>
+          <h3 id="productFormTitle" class="product-form-title">Novo produto</h3>
+          <label>Nome do produto *
+            <input name="name" placeholder="Ex.: Robux 800 — entrega automática" maxlength="120" required>
           </label>
-          <label>Preço (R$)
-            <input name="price" inputmode="decimal" placeholder="Ex.: 19,90" required>
+          <div class="form-row">
+            <label>Preço (R$) *
+              <input name="price" inputmode="decimal" placeholder="Ex.: 19,90" required>
+            </label>
+            <label>Categoria
+              <select name="category" id="categorySelect">
+                <option value="">Sem categoria</option>
+                <option>Roblox</option>
+                <option>Free Fire</option>
+                <option>Fortnite</option>
+                <option>Valorant</option>
+                <option>Minecraft</option>
+                <option>Gift cards</option>
+                <option>Contas</option>
+                <option>Itens</option>
+                <option>Serviços</option>
+                <option value="__outra">Outra…</option>
+              </select>
+            </label>
+          </div>
+          <label id="customCategoryWrap" hidden>Qual categoria?
+            <input name="customCategory" placeholder="Ex.: GTA, Steam, Xbox…" maxlength="60">
           </label>
-          <button class="btn-primary">Cadastrar produto</button>
+          <label>Descrição
+            <textarea name="description" rows="4" maxlength="2000"
+              placeholder="Conte o que o comprador recebe: quantidade, como entrega, prazo, regras…"></textarea>
+          </label>
+          <div class="image-field">
+            <span class="field-label">Foto do produto</span>
+            <div id="imagePreview" class="image-preview" hidden>
+              <img id="imagePreviewImg" alt="Prévia da foto do produto">
+              <button type="button" class="btn-ghost danger" id="removeImage">Remover foto</button>
+            </div>
+            <label class="upload-btn" for="imageInput">📷 Escolher foto da galeria</label>
+            <input type="file" id="imageInput" accept="image/jpeg,image/png,image/webp" hidden>
+            <p class="form-hint">A foto é comprimida no seu celular antes de enviar (máx. 800px).</p>
+            <label>…ou cole a URL de uma imagem
+              <input name="imageUrl" type="url" inputmode="url" placeholder="https://exemplo.com/foto.jpg" maxlength="500">
+            </label>
+          </div>
+          <label>Estoque — códigos de entrega automática
+            <textarea name="codes" id="codesInput" rows="5"
+              placeholder="Cole um código por linha:&#10;CODIGO-1111&#10;CODIGO-2222&#10;CODIGO-3333"></textarea>
+          </label>
+          <p class="form-hint stock-hint">⚡ <strong>Cada linha = 1 unidade.</strong> Quando alguém compra, um código sai do estoque e é entregue automaticamente ao comprador. <span id="codesCount"></span></p>
+          <div class="row product-form-actions">
+            <button class="btn-primary" id="productSubmit">Cadastrar produto</button>
+            <button type="button" class="btn-ghost" id="cancelEdit" hidden>Cancelar edição</button>
+          </div>
         </form>
         <ul id="products" class="product-grid"></ul>
       </div>

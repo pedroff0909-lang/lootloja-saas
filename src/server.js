@@ -45,7 +45,7 @@ async function readBody(req) {
     return typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
   }
   const chunks = []; let size = 0;
-  for await (const chunk of req) { size += chunk.length; if (size > 1_000_000) throw new Error('body muito grande'); chunks.push(chunk); }
+  for await (const chunk of req) { size += chunk.length; if (size > 1_500_000) throw new Error('body muito grande'); chunks.push(chunk); }
   if (!chunks.length) return {};
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
@@ -125,6 +125,85 @@ function publicRequest(r) {
     id: r.id, plan: r.plan, amountCents: r.amount_cents, status: r.status,
     txid: r.txid, createdAt: r.created_at, decidedAt: r.decided_at,
   };
+}
+
+
+// ---------- Produtos: validação de imagem/códigos ----------
+const MAX_IMAGE_BYTES = 400 * 1024; // imagem já comprimida no navegador
+// Só aceita data URL de imagem (jpeg/png/webp) com tamanho e assinatura
+// (magic bytes) conferidos — nunca confia só no que o cliente declarou.
+function validateImageData(value) {
+  if (value === undefined || value === null || value === '') return { imageData: null };
+  const str = String(value);
+  const m = str.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!m) return { error: 'Imagem inválida. Envie uma foto JPG, PNG ou WebP.' };
+  let buf;
+  try { buf = Buffer.from(m[2], 'base64'); } catch { return { error: 'Imagem inválida. Envie uma foto JPG, PNG ou WebP.' }; }
+  if (!buf.length) return { error: 'Imagem inválida. Envie uma foto JPG, PNG ou WebP.' };
+  if (buf.length > MAX_IMAGE_BYTES) return { error: 'Imagem muito grande (máx. 400 KB depois de comprimida). Tente outra foto.' };
+  const kind = m[1];
+  const magicOk = kind === 'jpeg'
+    ? buf[0] === 0xff && buf[1] === 0xd8
+    : kind === 'png'
+      ? buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      : buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+  if (!magicOk) return { error: 'Imagem inválida. Envie uma foto JPG, PNG ou WebP.' };
+  return { imageData: str };
+}
+function validateImageUrl(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return { imageUrl: null };
+  const str = String(value).trim();
+  if (str.length > 500) return { error: 'URL da imagem muito longa.' };
+  let url;
+  try { url = new URL(str); } catch { return { error: 'URL da imagem inválida.' }; }
+  if (!['http:', 'https:'].includes(url.protocol)) return { error: 'A URL da imagem precisa começar com http:// ou https://.' };
+  return { imageUrl: str };
+}
+// Códigos de estoque: aceita array ou texto com um código por linha.
+function parseCodes(input) {
+  const raw = Array.isArray(input) ? input : String(input || '').split(/\r?\n/);
+  const seen = new Set(); const codes = [];
+  for (const item of raw) {
+    const code = String(item).trim();
+    if (!code || seen.has(code)) continue;
+    seen.add(code); codes.push(code.slice(0, 500));
+    if (codes.length >= 500) break;
+  }
+  return codes;
+}
+// Valida os campos editáveis do produto. Com partial=true (PATCH), só
+// valida/devolve os campos presentes no corpo.
+function validateProductFields(b, { partial = false } = {}) {
+  const out = {};
+  const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+  if (!partial || has('name')) {
+    out.name = String(b.name || '').trim().slice(0, 120);
+    if (out.name.length < 2) return { error: 'Informe o nome do produto.' };
+  }
+  if (!partial || has('priceCents')) {
+    out.priceCents = Math.round(Number(b.priceCents));
+    if (!Number.isFinite(out.priceCents) || out.priceCents < 0) {
+      return { error: 'Preço inválido (use centavos, ex.: 1990 = R$ 19,90).' };
+    }
+  }
+  if (!partial || has('description')) out.description = String(b.description || '').trim().slice(0, 2000);
+  if (!partial || has('category')) out.category = String(b.category || '').trim().slice(0, 60);
+  if (!partial || has('imageData')) {
+    const v = validateImageData(b.imageData);
+    if (v.error) return v;
+    out.imageData = v.imageData;
+  }
+  if (!partial || has('imageUrl')) {
+    const v = validateImageUrl(b.imageUrl);
+    if (v.error) return v;
+    out.imageUrl = v.imageUrl;
+  }
+  if (partial && has('active')) out.active = b.active === true || b.active === 1 || b.active === 'true';
+  return { fields: out };
+}
+async function productWithStock(storeId, productId, runner = db) {
+  return runner.get(`SELECT pr.*, (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
+    FROM products pr WHERE pr.id=? AND pr.store_id=?`, productId, storeId);
 }
 
 async function handleApi(req, res, url) {
@@ -289,48 +368,101 @@ async function handleApi(req, res, url) {
   // Produtos — SEMPRE filtrados por store_id do usuário logado (isolamento).
   if (p === '/api/products' && method === 'GET') {
     const products = await db.all(`SELECT pr.*, (SELECT COUNT(*) FROM stock_codes sc WHERE sc.product_id=pr.id AND sc.status='available') AS stock_available
-      FROM products pr WHERE pr.store_id=? ORDER BY pr.id DESC`, user.store_id);
+      FROM products pr WHERE pr.store_id=? ORDER BY pr.active DESC, pr.id DESC`, user.store_id);
     return sendJson(res, 200, { ok: true, products });
   }
   if (p === '/api/products' && method === 'POST') {
     const b = await readBody(req);
-    const name = String(b.name || '').trim();
-    const priceCents = Math.round(Number(b.priceCents));
-    if (name.length < 2) return fail(res, 400, 'Informe o nome do produto.');
-    if (!Number.isFinite(priceCents) || priceCents < 0) return fail(res, 400, 'Preço inválido (use centavos, ex.: 1990 = R$ 19,90).');
+    const { fields, error } = validateProductFields(b);
+    if (error) return fail(res, 400, error);
+    const codes = parseCodes(b.codes);
     const sub = await getSubscription(user.store_id);
     const count = (await db.get('SELECT COUNT(*) AS c FROM products WHERE store_id=? AND active=TRUE', user.store_id)).c;
     if (sub.max_products !== null && count >= sub.max_products) {
       return fail(res, 403, `Limite do plano ${sub.plan_name}: até ${sub.max_products} produtos. Faça upgrade para cadastrar mais.`);
     }
-    const info = await db.run('INSERT INTO products(store_id,name,description,price_cents) VALUES (?,?,?,?) RETURNING id',
-      user.store_id, name, String(b.description || ''), priceCents);
-    return sendJson(res, 201, { ok: true, product: await db.get('SELECT * FROM products WHERE id=? AND store_id=?', Number(info.lastInsertRowid), user.store_id) });
+    const productId = await db.transaction(async (tx) => {
+      const info = await tx.run(
+        'INSERT INTO products(store_id,name,description,category,image_data,image_url,price_cents) VALUES (?,?,?,?,?,?,?) RETURNING id',
+        user.store_id, fields.name, fields.description, fields.category, fields.imageData, fields.imageUrl, fields.priceCents);
+      const id = Number(info.lastInsertRowid);
+      for (const code of codes) {
+        await tx.run('INSERT INTO stock_codes(store_id,product_id,code) VALUES (?,?,?)', user.store_id, id, code);
+      }
+      return id;
+    });
+    return sendJson(res, 201, { ok: true, product: await productWithStock(user.store_id, productId) });
   }
   const productMatch = p.match(/^\/api\/products\/(\d+)$/);
   if (productMatch && method === 'GET') {
-    const product = await db.get('SELECT * FROM products WHERE id=? AND store_id=?', Number(productMatch[1]), user.store_id);
+    const product = await productWithStock(user.store_id, Number(productMatch[1]));
     if (!product) return fail(res, 404, 'Produto não encontrado na sua loja.');
     return sendJson(res, 200, { ok: true, product });
   }
+  if (productMatch && method === 'PATCH') {
+    const productId = Number(productMatch[1]);
+    const existing = await db.get('SELECT * FROM products WHERE id=? AND store_id=?', productId, user.store_id);
+    if (!existing) return fail(res, 404, 'Produto não encontrado na sua loja.');
+    const b = await readBody(req);
+    const { fields, error } = validateProductFields(b, { partial: true });
+    if (error) return fail(res, 400, error);
+    // Reativar respeita o limite de produtos ativos do plano.
+    const wasActive = existing.active === true || existing.active === 1;
+    if (fields.active === true && !wasActive) {
+      const sub = await getSubscription(user.store_id);
+      const count = (await db.get('SELECT COUNT(*) AS c FROM products WHERE store_id=? AND active=TRUE', user.store_id)).c;
+      if (sub.max_products !== null && count >= sub.max_products) {
+        return fail(res, 403, `Limite do plano ${sub.plan_name}: até ${sub.max_products} produtos ativos. Pause outro produto ou faça upgrade.`);
+      }
+    }
+    const columns = { name: 'name', description: 'description', category: 'category',
+      imageData: 'image_data', imageUrl: 'image_url', priceCents: 'price_cents', active: 'active' };
+    const sets = []; const params = [];
+    for (const [key, column] of Object.entries(columns)) {
+      if (Object.prototype.hasOwnProperty.call(fields, key)) {
+        sets.push(`${column}=?`);
+        params.push(key === 'active' ? (fields.active ? true : false) : fields[key]);
+      }
+    }
+    if (sets.length) {
+      await db.run(`UPDATE products SET ${sets.join(', ')} WHERE id=? AND store_id=?`,
+        ...params, productId, user.store_id);
+    }
+    return sendJson(res, 200, { ok: true, product: await productWithStock(user.store_id, productId) });
+  }
   if (productMatch && method === 'DELETE') {
-    const info = await db.run('UPDATE products SET active=FALSE WHERE id=? AND store_id=?', Number(productMatch[1]), user.store_id);
-    if (Number(info.changes) === 0) return fail(res, 404, 'Produto não encontrado na sua loja.');
-    return sendJson(res, 200, { ok: true });
+    const productId = Number(productMatch[1]);
+    const existing = await db.get('SELECT * FROM products WHERE id=? AND store_id=?', productId, user.store_id);
+    if (!existing) return fail(res, 404, 'Produto não encontrado na sua loja.');
+    const orders = (await db.get('SELECT COUNT(*) AS c FROM orders WHERE product_id=? AND store_id=?',
+      productId, user.store_id)).c;
+    if (orders > 0) {
+      // Com histórico de pedidos, excluir de verdade quebraria o registro:
+      // pausa o produto e avisa.
+      await db.run('UPDATE products SET active=FALSE WHERE id=? AND store_id=?', productId, user.store_id);
+      return sendJson(res, 200, { ok: true, paused: true,
+        message: 'Este produto já teve pedidos, então foi pausado em vez de excluído (para manter o histórico).' });
+    }
+    await db.transaction(async (tx) => {
+      await tx.run('DELETE FROM stock_codes WHERE product_id=? AND store_id=?', productId, user.store_id);
+      await tx.run('DELETE FROM products WHERE id=? AND store_id=?', productId, user.store_id);
+    });
+    return sendJson(res, 200, { ok: true, deleted: true, message: 'Produto excluído.' });
   }
   const codesMatch = p.match(/^\/api\/products\/(\d+)\/codes$/);
   if (codesMatch && method === 'POST') {
     const product = await db.get('SELECT * FROM products WHERE id=? AND store_id=?', Number(codesMatch[1]), user.store_id);
     if (!product) return fail(res, 404, 'Produto não encontrado na sua loja.');
     const b = await readBody(req);
-    const codes = (Array.isArray(b.codes) ? b.codes : []).map((c) => String(c).trim()).filter(Boolean).slice(0, 500);
-    if (!codes.length) return fail(res, 400, 'Envie ao menos um código em "codes".');
+    const codes = parseCodes(b.codes);
+    if (!codes.length) return fail(res, 400, 'Cole ao menos um código de estoque (um por linha).');
     await db.transaction(async (tx) => {
       for (const code of codes) {
         await tx.run('INSERT INTO stock_codes(store_id,product_id,code) VALUES (?,?,?)', user.store_id, product.id, code);
       }
     });
-    return sendJson(res, 201, { ok: true, added: codes.length });
+    const updated = await productWithStock(user.store_id, product.id);
+    return sendJson(res, 201, { ok: true, added: codes.length, stockAvailable: Number(updated.stock_available) });
   }
 
   if (p === '/api/customers' && method === 'GET') {

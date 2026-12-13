@@ -52,23 +52,211 @@ function showSection(name) {
 $$('[data-section]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.section)));
 $$('[data-goto]').forEach((btn) => btn.addEventListener('click', () => showSection(btn.dataset.goto)));
 
+/* ----- Produtos: cadastro completo (foto, descrição, estoque) ----- */
+let productsCache = [];
+let editingProductId = null;
+let currentImageData = null; // data URL comprimida, pronta para enviar
+let imageRemoved = false;
+
+// Só renderiza imagem que passa na mesma validação do servidor.
+const safeImageSrc = (p) => {
+  if (p.image_data && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(p.image_data)) return p.image_data;
+  if (p.image_url && /^https?:\/\/[^\s"'<>]+$/.test(p.image_url)) return p.image_url;
+  return null;
+};
+const isActive = (p) => p.active === true || p.active === 1;
+
 function renderProducts(products) {
+  productsCache = products;
   $('#statProducts').textContent = products.length;
-  $('#products').innerHTML = products.length ? products.map((p) => `
-    <li class="product-card">
-      <span class="product-thumb" aria-hidden="true">🎁</span>
+  $('#products').innerHTML = products.length ? products.map((p) => {
+    const src = safeImageSrc(p);
+    const stock = Number(p.stock_available) || 0;
+    return `
+    <li class="product-card${isActive(p) ? '' : ' paused'}">
+      ${src
+        ? `<img class="product-photo" src="${escapeHtml(src)}" alt="Foto de ${escapeHtml(p.name)}" loading="lazy">`
+        : '<span class="product-photo placeholder" aria-hidden="true">🎁</span>'}
       <div class="product-info">
-        <strong>${escapeHtml(p.name)}</strong>
-        <p class="product-stock${Number(p.stock_available) <= 0 ? ' low' : ''}">${
-          Number(p.stock_available) > 0 ? `Estoque: ${escapeHtml(p.stock_available)} código(s)` : 'Sem estoque no momento'
+        <div class="product-head">
+          <strong>${escapeHtml(p.name)}</strong>
+          <span class="product-price">${brl(p.price_cents)}</span>
+        </div>
+        <div class="product-tags">
+          ${p.category ? `<span class="chip">${escapeHtml(p.category)}</span>` : ''}
+          ${isActive(p) ? '' : '<span class="chip paused-chip">⏸ Pausado</span>'}
+        </div>
+        ${p.description ? `<p class="product-desc">${escapeHtml(p.description)}</p>` : ''}
+        <p class="product-stock${stock <= 0 ? ' low' : ''}">${
+          stock > 0 ? `⚡ Estoque: ${stock} código(s) para entrega automática` : '⚠️ Sem estoque — adicione códigos para vender'
         }</p>
+        <div class="product-actions">
+          <button type="button" class="btn-ghost" data-edit="${escapeHtml(p.id)}">✏️ Editar</button>
+          <button type="button" class="btn-ghost" data-stock="${escapeHtml(p.id)}">＋ Estoque</button>
+          <button type="button" class="btn-ghost" data-toggle="${escapeHtml(p.id)}">${isActive(p) ? '⏸ Pausar' : '▶️ Reativar'}</button>
+          <button type="button" class="btn-ghost danger" data-delete="${escapeHtml(p.id)}">🗑 Excluir</button>
+        </div>
+        <div class="stock-panel" id="stock-panel-${escapeHtml(p.id)}" hidden>
+          <label>Adicionar códigos (um por linha = 1 unidade)
+            <textarea rows="4" placeholder="CODIGO-1111&#10;CODIGO-2222"></textarea>
+          </label>
+          <button type="button" class="btn-primary" data-save-stock="${escapeHtml(p.id)}">Adicionar ao estoque</button>
+        </div>
       </div>
-      <span class="product-price">${brl(p.price_cents)}</span>
-    </li>`).join('')
+    </li>`;
+  }).join('')
     : `<li class="empty-state"><span class="empty-icon" aria-hidden="true">🕹️</span>
          <strong>Nenhum produto ainda</strong>
-         Cadastre seu primeiro produto no formulário acima e comece a vender.</li>`;
+         Cadastre seu primeiro produto no formulário acima, com foto e códigos de estoque, e comece a vender.</li>`;
+
+  $('#products').querySelectorAll('[data-edit]').forEach((btn) =>
+    btn.addEventListener('click', () => startEdit(btn.dataset.edit)));
+  $('#products').querySelectorAll('[data-stock]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const panel = $('#stock-panel-' + btn.dataset.stock);
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) panel.querySelector('textarea').focus();
+    }));
+  $('#products').querySelectorAll('[data-save-stock]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const panel = $('#stock-panel-' + btn.dataset.saveStock);
+      const codes = panel.querySelector('textarea').value;
+      if (!codes.trim()) { msg('Cole ao menos um código, um por linha.', 'error'); return; }
+      try {
+        const d = await api(`/api/products/${btn.dataset.saveStock}/codes`,
+          { method: 'POST', body: JSON.stringify({ codes }) });
+        msg(`${d.added} código(s) adicionado(s)! Estoque agora: ${d.stockAvailable} ⚡`);
+        refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+  $('#products').querySelectorAll('[data-toggle]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const product = productsCache.find((x) => String(x.id) === btn.dataset.toggle);
+      if (!product) return;
+      try {
+        await api(`/api/products/${product.id}`, { method: 'PATCH',
+          body: JSON.stringify({ active: !isActive(product) }) });
+        msg(isActive(product) ? 'Produto pausado ⏸' : 'Produto reativado ▶️');
+        refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
+  $('#products').querySelectorAll('[data-delete]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const product = productsCache.find((x) => String(x.id) === btn.dataset.delete);
+      if (!product) return;
+      if (!confirm(`Excluir "${product.name}"? Essa ação não tem volta.`)) return;
+      try {
+        const d = await api(`/api/products/${product.id}`, { method: 'DELETE' });
+        msg(d.message || 'Produto excluído.');
+        if (String(editingProductId) === String(product.id)) resetProductForm();
+        refresh();
+      } catch (err) { msg(err.message, 'error'); }
+    }));
 }
+
+/* Foto: comprime no navegador (máx. 800px) antes de enviar em base64. */
+async function compressImage(file) {
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  let source = bitmap;
+  if (!source) {
+    source = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  const w0 = source.width; const h0 = source.height;
+  for (const maxSide of [800, 640, 480]) {
+    const scale = Math.min(1, maxSide / Math.max(w0, h0));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w0 * scale));
+    canvas.height = Math.max(1, Math.round(h0 * scale));
+    canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.85, 0.7, 0.55]) {
+      let dataUrl = canvas.toDataURL('image/webp', quality);
+      if (!dataUrl.startsWith('data:image/webp')) dataUrl = canvas.toDataURL('image/jpeg', quality);
+      // base64 infla ~33%; alvo: arquivo final abaixo de ~380 KB.
+      if (dataUrl.length < 510_000) return dataUrl;
+    }
+  }
+  throw new Error('Não consegui comprimir essa foto. Tente outra imagem.');
+}
+function showImagePreview(src) {
+  const wrap = $('#imagePreview');
+  if (src) { $('#imagePreviewImg').src = src; wrap.hidden = false; }
+  else { $('#imagePreviewImg').removeAttribute('src'); wrap.hidden = true; }
+}
+$('#imageInput').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    currentImageData = await compressImage(file);
+    imageRemoved = false;
+    $('#productForm').elements.imageUrl.value = '';
+    showImagePreview(currentImageData);
+    msg('Foto pronta! 📷');
+  } catch (err) { msg(err.message || 'Não consegui ler essa foto.', 'error'); }
+  e.target.value = '';
+});
+$('#removeImage').addEventListener('click', () => {
+  currentImageData = null; imageRemoved = true;
+  $('#productForm').elements.imageUrl.value = '';
+  showImagePreview(null);
+});
+$('#productForm').elements.imageUrl.addEventListener('change', (e) => {
+  const url = e.target.value.trim();
+  if (/^https?:\/\/[^\s"'<>]+$/.test(url)) {
+    currentImageData = null; imageRemoved = false;
+    showImagePreview(url);
+  }
+});
+$('#categorySelect').addEventListener('change', (e) => {
+  $('#customCategoryWrap').hidden = e.target.value !== '__outra';
+});
+$('#codesInput').addEventListener('input', (e) => {
+  const n = e.target.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).length;
+  $('#codesCount').textContent = n ? `Você colou ${n} código(s) = ${n} unidade(s) em estoque.` : '';
+});
+
+function resetProductForm() {
+  editingProductId = null; currentImageData = null; imageRemoved = false;
+  const form = $('#productForm');
+  form.reset();
+  $('#customCategoryWrap').hidden = true;
+  $('#codesCount').textContent = '';
+  showImagePreview(null);
+  $('#productFormTitle').textContent = 'Novo produto';
+  $('#productSubmit').textContent = 'Cadastrar produto';
+  $('#cancelEdit').hidden = true;
+}
+function startEdit(id) {
+  const p = productsCache.find((x) => String(x.id) === String(id));
+  if (!p) return;
+  resetProductForm();
+  editingProductId = p.id;
+  const form = $('#productForm');
+  form.elements.name.value = p.name || '';
+  form.elements.price.value = (Number(p.price_cents) / 100).toFixed(2).replace('.', ',');
+  form.elements.description.value = p.description || '';
+  const select = $('#categorySelect');
+  const known = [...select.options].some((o) => o.value === p.category);
+  if (p.category && known) select.value = p.category;
+  else if (p.category) {
+    select.value = '__outra';
+    $('#customCategoryWrap').hidden = false;
+    form.elements.customCategory.value = p.category;
+  }
+  currentImageData = p.image_data || null;
+  form.elements.imageUrl.value = p.image_url || '';
+  showImagePreview(safeImageSrc(p));
+  $('#productFormTitle').textContent = `Editar: ${p.name}`;
+  $('#productSubmit').textContent = 'Salvar alterações';
+  $('#cancelEdit').hidden = false;
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  form.elements.name.focus();
+}
+$('#cancelEdit').addEventListener('click', resetProductForm);
 
 function markCurrentPlan(planName) {
   const key = String(planName || '').toLowerCase();
@@ -185,9 +373,35 @@ $('#resetForm').addEventListener('submit', async (e) => { e.preventDefault();
   try { const d = await api('/api/auth/reset-password', { method: 'POST', body: JSON.stringify({ token: resetToken, ...formData(e.target) }) }); msg(d.message); $('#resetForm').hidden = true; $$('[data-auth-tab]').forEach((tab) => { tab.disabled = false; }); showAuthTab('loginForm'); }
   catch (err) { msg(err.message, 'error'); } });
 $('#productForm').addEventListener('submit', async (e) => { e.preventDefault();
-  const d = formData(e.target);
-  try { await api('/api/products', { method: 'POST', body: JSON.stringify({ name: d.name, priceCents: Math.round(parseFloat(String(d.price).replace(',', '.')) * 100) }) }); msg('Produto cadastrado! 📦'); e.target.reset(); refresh(); }
-  catch (err) { msg(err.message, 'error'); } });
+  const form = e.target;
+  const d = formData(form);
+  const priceText = String(d.price).trim();
+  const priceCents = Math.round(parseFloat(
+    priceText.includes(',') ? priceText.replace(/\./g, '').replace(',', '.') : priceText) * 100);
+  if (!Number.isFinite(priceCents) || priceCents < 0) { msg('Preço inválido. Ex.: 19,90', 'error'); return; }
+  const category = d.category === '__outra' ? String(d.customCategory || '').trim() : (d.category || '');
+  const payload = {
+    name: d.name, priceCents, description: d.description || '', category,
+    imageData: imageRemoved ? null : currentImageData,
+    imageUrl: String(d.imageUrl || '').trim() || null,
+  };
+  try {
+    if (editingProductId) {
+      await api(`/api/products/${editingProductId}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      if (String(d.codes || '').trim()) {
+        const added = await api(`/api/products/${editingProductId}/codes`,
+          { method: 'POST', body: JSON.stringify({ codes: d.codes }) });
+        msg(`Produto atualizado e ${added.added} código(s) adicionado(s) ao estoque ⚡`);
+      } else msg('Produto atualizado! ✏️');
+    } else {
+      const created = await api('/api/products',
+        { method: 'POST', body: JSON.stringify({ ...payload, codes: d.codes || '' }) });
+      const stock = Number(created.product.stock_available) || 0;
+      msg(stock ? `Produto cadastrado com ${stock} código(s) em estoque 📦⚡` : 'Produto cadastrado! 📦');
+    }
+    resetProductForm();
+    refresh();
+  } catch (err) { msg(err.message, 'error'); } });
 $$('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
   try {
     const d = await api('/api/subscription/checkout', { method: 'POST', body: JSON.stringify({ plan: btn.dataset.plan }) });

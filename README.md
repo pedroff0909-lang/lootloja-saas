@@ -49,7 +49,10 @@ TEST_DATABASE_URL=postgres://usuario:senha@localhost:5432/lootloja_teste npm tes
 ```
 
 Ela prova: cadastro, login, isolamento entre lojas (usuário B não acessa
-dados da loja A), limite de 5 produtos do plano Grátis, entrega automática
+dados da loja A), cadastro completo de produto (descrição, categoria, foto
+comprimida no navegador de até 400 KB ou URL, estoque de códigos um por
+linha, edição, pausar/reativar e excluir), limite de 5 produtos do plano
+Grátis, entrega automática
 de código (inclusive com pedidos simultâneos no Postgres), checkout mock,
 webhook liberando o plano Pro, webhook repetido sem efeito duplicado,
 recuperação de senha com e-mail na outbox e `/health`. Backup/restauração
